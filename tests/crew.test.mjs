@@ -720,10 +720,12 @@ test('坏的文件形态：提前拒绝、不先建队、不把目录当成已�
 
 // ---------------------------------------------------------------- SKILL.md
 
-test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且只展示已支持的命令', () => {
+test('SKILL.md 里的命令示例原样跑通（只替换路径占位），导出、导入、手艺包的示例也在其中', () => {
   const skill = read(path.join(REPO, 'SKILL.md'));
   assert.match(skill, /^---\nname: agent-crew\ndescription: [^\n]+\n---\n/, '开头是必要的 YAML 头');
-  assert.doesNotMatch(skill, /crew\.mjs (export|import|craft-pack)/, '不展示还没做的命令');
+  for (const command of ['export --project', 'import --project', 'craft-pack export', 'craft-pack import']) {
+    assert.ok(skill.includes(`crew.mjs ${command}`), `SKILL.md 展示了已支持的命令：${command}`);
+  }
 
   const commands = [];
   let inFence = false;
@@ -734,12 +736,17 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且�
     }
     if (inFence && line.startsWith('node ')) commands.push(line);
   }
-  assert.equal(commands.length, 15, 'SKILL.md 里应有 15 条可运行示例');
+  assert.equal(commands.length, 20, 'SKILL.md 里应有 20 条可运行示例');
 
   const dir = newDir('skill');
+  const fresh = newDir('skill-fresh'); // 示例里的 <新项目目录>：一个空着的已有目录
+  const projectPack = path.join(TMP_ROOT, 'skill-team.tar.gz');
+  const craftPack = path.join(TMP_ROOT, 'skill-director.tar.gz');
   const tokenize = (line) => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
   const exec = (command) => {
-    const tokens = tokenize(command).map((arg) => arg.replaceAll('<仓库路径>', REPO).replaceAll('<项目目录>', dir));
+    const tokens = tokenize(command).map((arg) =>
+      arg.replaceAll('<仓库路径>', REPO).replaceAll('<项目目录>', dir).replaceAll('<新项目目录>', fresh).replaceAll('<项目包>', projectPack).replaceAll('<手艺包>', craftPack),
+    );
     assert.equal(tokens[0], 'node');
     assert.equal(tokens[1], CREW, '示例里的脚本路径就是仓库里的 scripts/crew.mjs');
     return ok(run(tokens.slice(2)));
@@ -750,8 +757,8 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且�
   assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演、`editor` 剪辑'));
   assert.ok(read(path.join(dir, 'AGENTS.md')).endsWith('## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n'));
 
-  // 后 7 条：提单 → 推进 → 结案 → 归档单子 → 归档角色 → 刷新速览 → 自检
-  commands.slice(8).forEach(exec);
+  // 第 9–15 条：提单 → 推进 → 结案 → 归档单子 → 归档角色 → 刷新速览 → 自检
+  commands.slice(8, 15).forEach(exec);
   assert.ok(!fs.existsSync(team(dir, 'roles', 'editor')), '归档的角色不在 roles/ 下了');
   const months = fs.readdirSync(team(dir, 'archive', 'roles')).filter((name) => /^\d{4}-\d{2}$/.test(name));
   assert.equal(months.length, 1);
@@ -765,4 +772,19 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且�
   assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演'));
   assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /共有 1 个角色：\n- director/);
   assert.equal(run(['check', '--project', dir]).code, 0);
+
+  // 最后 5 条：导出项目包 → 导入空目录 → 自检；然后导演在原项目里又写了手艺（示例说明里的假设）→ 导出手艺包 → 追加到新项目里导演的 CRAFT.md
+  commands.slice(15, 18).forEach(exec);
+  const craft = team(dir, 'roles', 'director', 'CRAFT.md');
+  write(craft, '# 导演手艺\n\n- 先定节奏再补画面。\n  来源：第 2 集返工，2026-11-20。\n- ★ 字号不小于 1080p 画布下的 48px。\n');
+  commands.slice(18).forEach(exec);
+  const projectId = JSON.parse(read(team(dir, 'manifest.json'))).project_id;
+  assert.equal(JSON.parse(read(team(fresh, 'manifest.json'))).project_id, projectId, '导入干净目录后 project_id 不变');
+  assert.equal(fs.readdirSync(team(fresh, 'roles')).join(), 'director', '归档掉的 editor 只在 archive/ 里，不回到 roles/');
+  assert.ok(fs.existsSync(team(fresh, 'archive', 'roles', months[0], 'editor', 'ROLE.md')), '归档角色随包还原');
+  assert.equal(run(['check', '--project', fresh]).code, 0);
+  const importedCraft = read(team(fresh, 'roles', 'director', 'CRAFT.md'));
+  assert.match(importedCraft, /^- 先定节奏再补画面。\n  来源：第 2 集返工，2026-11-20。$/m, '多行手艺原样带过去');
+  assert.match(importedCraft, /^- ★ 字号/m);
+  assert.match(importedCraft, /craft-pack import 追加/);
 });

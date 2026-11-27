@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // agent-crew 的本地管理脚本：零第三方依赖，只用 Node 24 自带模块。
-// 本段支持的子命令：init、role add/list/archive、brief、inbox file/status/archive、check。
-// 项目打包导入、手艺包、memloom 联动仍是后续计划，这里不实现，也不假装检查。
-
+// 子命令：init、role add/list/archive、brief、inbox file/status/archive、check，
+// 以及 export、import、craft-pack export/import（便携包，实现在 crew-portable.mjs 和 crew-tar.mjs）。
+// memloom 联动仍是后续计划，这里不实现，也不假装检查。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -76,7 +76,22 @@ const USAGE = `用法：node scripts/crew.mjs <子命令> [参数]
 
   check --project <目录>
       离线自检：manifest、名册与 roles/ 目录是否一致、BRIEF/STATE 体积、CRAFT 条数、FACTS 编号与日期，
-      以及已经启用的交接区（断链、状态不一致、编号重复）。全部通过返回 0，有问题返回 1 并逐条列出。`;
+      以及已经启用的交接区（断链、状态不一致、编号重复）。全部通过返回 0，有问题返回 1 并逐条列出。
+
+  export --project <目录> --out <包.tar.gz>
+      把整个 .team/ 打成一个 gzip 压缩的 tar 包（带清单和每个文件的 sha256），排除缓存、锁、临时文件和疑似凭据。
+      --out 必须显式给出、放在 .team/ 之外；已有同名文件时拒绝，不覆盖。
+
+  import --project <目录> <包.tar.gz> [--mode merge|replace]
+      把项目包导入一个已有的项目目录。目录里没有 .team/ 就原样还原（project_id 不变）；已有 .team/ 只接受同一个 project_id。
+      默认 merge：只新增本地没有的文件和完整角色，本地已有的文件一律不覆盖，合不来的按整块跳过并列出来。
+      replace：用包里列出的内容替换本地同名文件，不删包里没有的本地文件；会让名册或交接区对不上时整个拒绝。
+
+  craft-pack export --project <目录> --role <角色名> --out <包.tar.gz>
+      只把某个角色的 CRAFT.md 打成手艺包，带到下一个同类项目复用。
+
+  craft-pack import --project <目录> --role <角色名> <包.tar.gz>
+      把手艺包里的条目追加到这个角色（必须已存在）的 CRAFT.md 末尾：原有内容原样保留，已有的条目不重复追加，超过 40 条拒绝。`;
 // ---------------------------------------------------------------- 基础工具
 
 class CrewError extends Error {}
@@ -2082,7 +2097,9 @@ function checkRoleArchive(team, problems, passed) {
 
 // ---------------------------------------------------------------- 入口
 
-function main() {
+// 入口是 async 的只因为便携模块按需动态加载：它要用本文件里的锁、回滚等现成工具，
+// 而本文件顶层就调用 main()，静态互相 import 会在求值顺序上打结
+async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (!command) {
     process.stderr.write(`${USAGE}\n`);
@@ -2111,7 +2128,11 @@ function main() {
     }
     if (command === 'brief') return cmdBrief(rest);
     if (command === 'check') return cmdCheck(rest);
-    return usage(`不认识的子命令「${command}」。现在支持 init、role add/list/archive、brief、inbox file/status/archive、check。`);
+    if (command === 'export' || command === 'import' || command === 'craft-pack') {
+      const portable = await import('./crew-portable.mjs');
+      return portable.run(command, rest);
+    }
+    return usage(`不认识的子命令「${command}」。现在支持 init、role add/list/archive、brief、inbox file/status/archive、check、export、import、craft-pack export/import。`);
   } catch (error) {
     if (error instanceof CrewError) {
       note(`错误：${error.message}`);
@@ -2129,3 +2150,11 @@ function main() {
 }
 
 main();
+
+// 给便携包模块（crew-portable.mjs）用的现成工具：错误类型、参数解析、受控路径检查、名册读写、项目锁与失败回滚
+export {
+  CrewError, UsageError, fail, usage, out, note, fmt, parseArgs, assertNoPositional, resolveProject, lstat, guardNoSymlink,
+  guardDir, guardPlainFile, guardRolesDir, teamPaths, requireInitialized, manifestProblems, readRoster, parseRoster, renderRoster,
+  replaceRegion, ROSTER_START, ROSTER_END, withProjectLock, runTx, writeNew, writeAtomic, countCraft, roleArg, requireRoleDir,
+  localDate, SLUG_RE, SCHEMA_VERSION, CRAFT_HARD_LIMIT,
+};

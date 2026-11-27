@@ -109,28 +109,27 @@
   - 项目内可开启 `.team/.mind.db`，让本项目角色的经历也能享受本地 0.6B 语义检索、后台自动凝结与过时淘汰，并自动刷新导出 `.team/BRIEF.md` 和 `CRAFT.md`；
   - 在具体项目里冒出的跨项目通用经验，可以直接升格回你的个人记忆层，带进下一个完全不同的项目。
 
-## 当前进度：建队自检与角色交接两条链路已经能跑
+## 当前进度：建队自检、角色交接、打包迁移三条链路已经能跑
 
-仓库现在提供两条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档、`check` 做离线自检（含已经启用的交接区）。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs`。
+仓库现在提供三条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检；`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档；`export` 把整个 `.team/` 打成带 sha256 清单的 `.tar.gz`（自动排除缓存、锁、临时文件和疑似凭据）、`import` 还原到干净目录或合并进同一个项目、`craft-pack export` / `import` 把一个角色的手艺带到下一个项目。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，包的格式、排除规则和合并方式在 [references/PORTABLE.md](references/PORTABLE.md)；`examples/` 里有两份跨领域示例（软件研发班底、短视频制片班底），各自 README 的命令可以原样运行；离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs tests/crew-portable.test.mjs`。
 
-这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）；项目打包与导入、手艺包、跨领域示例目录和 memloom 联动仍是后续计划，下文目录结构里对应的条目也还是规划。
+这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）；与 memloom 的联动（读写 `.mind.db`、把凝结结果刷回 `CRAFT.md` 和 `BRIEF.md`）仍是后续计划，导出时只是不打包 `.mind.db*`。
 
 ---
 
-## 仓库结构与技术选型（规划）
+## 仓库结构与技术选型
 
 为了保证跨平台、零折腾，`agent-crew` 的核心形态是一个**标准 Skill 包**：
-- **协议与模板**：纯 Markdown（`SKILL.md`、`references/`、`templates/`），任何 Agent 读了就能按规矩干活；
-- **管理脚本（`scripts/`）**：TypeScript / Node 24（零外部依赖单文件脚本）或 Python 3.9+ 标准库实现，提供幂等、防撞号、防写花的机械操作（`init`、`role`、`brief`、`check`、`inbox`、`export`、`import`、`craft-pack`）。
+- **协议与模板**：纯 Markdown（`SKILL.md`、`references/`；TEAM / ROLE / STATE / BRIEF 的模板内嵌在脚本里，避免两处维护），任何 Agent 读了就能按规矩干活；
+- **管理脚本（`scripts/`）**：Node 24 零外部依赖的 ESM 脚本（`crew.mjs` 是入口，`crew-portable.mjs` 和 `crew-tar.mjs` 管便携包），提供幂等、防撞号、防写花的机械操作（`init`、`role`、`brief`、`check`、`inbox`、`export`、`import`、`craft-pack`）。
 
 ```text
 agent-crew/
 ├── SKILL.md                   # 总台与角色共用的极简统一入口
 ├── docs/
 │   └── DESIGN.md              # 完整协议、目录规范、CLI 规格与验收标准
-├── references/                # 按需展开的细分协议（编排分工、状态收页、交接、宿主适配）
-├── templates/                 # TEAM / ROLE / STATE / BRIEF 等极简大白话模板
-├── scripts/                   # 零依赖本地管理脚本 (crew)
+├── references/                # 按需展开的细分协议（交接 inbox.md、打包迁移 PORTABLE.md）
+├── scripts/                   # 零依赖本地管理脚本 crew（crew.mjs、crew-portable.mjs、crew-tar.mjs）
 ├── examples/                  # 跨领域建队示例（软件研发班底 / 短视频制片班底）
 ├── tests/                     # 离线临时目录自动化回归测试
 └── AGENTS.md                  # 给施工 Agent 的项目纪律与验收清单
@@ -141,6 +140,7 @@ agent-crew/
 ## 延伸阅读
 
 - 想看完整的编排协议、CLI 命令规格、`BRIEF.md` 生成逻辑、手艺包导入导出格式以及验收标准，请直接阅读 [docs/DESIGN.md](docs/DESIGN.md)。
+- 项目包与手艺包的格式、排除规则、合并方式和恢复步骤在 [references/PORTABLE.md](references/PORTABLE.md)。
 - 如果你是来参与开发的 AI Agent，开工前请先读 [AGENTS.md](AGENTS.md)。
 
 ## License
