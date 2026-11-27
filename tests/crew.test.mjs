@@ -295,7 +295,7 @@ test('role add：目录穿越、绝对路径分段、保留名、大写和带换
   // 用法错误返回 2
   assert.equal(run(['role', 'add', '--project', dir]).code, 2);
   assert.equal(run(['role', 'add', '--project', dir, 'writer', '--title', '主笔']).code, 2);
-  assert.equal(run(['role', 'archive', '--project', dir, 'writer']).code, 2);
+  assert.equal(run(['role', 'archive', '--project', dir]).code, 2, 'role archive 少了角色名是用法错误（命令本身已支持）');
   assert.equal(run(['nope']).code, 2);
   assert.equal(run([]).code, 2);
   assert.equal(run(['help']).code, 0);
@@ -723,7 +723,7 @@ test('坏的文件形态：提前拒绝、不先建队、不把目录当成已�
 test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且只展示已支持的命令', () => {
   const skill = read(path.join(REPO, 'SKILL.md'));
   assert.match(skill, /^---\nname: agent-crew\ndescription: [^\n]+\n---\n/, '开头是必要的 YAML 头');
-  assert.doesNotMatch(skill, /crew\.mjs (role archive|inbox|export|import|craft-pack)/, '不展示还没做的命令');
+  assert.doesNotMatch(skill, /crew\.mjs (export|import|craft-pack)/, '不展示还没做的命令');
 
   const commands = [];
   let inFence = false;
@@ -734,20 +734,35 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且�
     }
     if (inFence && line.startsWith('node ')) commands.push(line);
   }
-  assert.equal(commands.length, 8, 'SKILL.md 里应有 8 条可运行示例');
+  assert.equal(commands.length, 15, 'SKILL.md 里应有 15 条可运行示例');
 
   const dir = newDir('skill');
   const tokenize = (line) => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
-  for (const command of commands) {
-    const tokens = tokenize(command)
-      .map((arg) => arg.replaceAll('<仓库路径>', REPO).replaceAll('<项目目录>', dir));
+  const exec = (command) => {
+    const tokens = tokenize(command).map((arg) => arg.replaceAll('<仓库路径>', REPO).replaceAll('<项目目录>', dir));
     assert.equal(tokens[0], 'node');
     assert.equal(tokens[1], CREW, '示例里的脚本路径就是仓库里的 scripts/crew.mjs');
-    ok(run(tokens.slice(2)));
-  }
+    return ok(run(tokens.slice(2)));
+  };
+  commands.slice(0, 8).forEach(exec);
   assert.ok(fs.existsSync(team(dir, 'roles', 'director', 'STATE.md')));
   assert.ok(fs.existsSync(team(dir, 'roles', 'editor', 'ROLE.md')));
   assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演、`editor` 剪辑'));
   assert.ok(read(path.join(dir, 'AGENTS.md')).endsWith('## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n'));
+
+  // 后 7 条：提单 → 推进 → 结案 → 归档单子 → 归档角色 → 刷新速览 → 自检
+  commands.slice(8).forEach(exec);
+  assert.ok(!fs.existsSync(team(dir, 'roles', 'editor')), '归档的角色不在 roles/ 下了');
+  const months = fs.readdirSync(team(dir, 'archive', 'roles')).filter((name) => /^\d{4}-\d{2}$/.test(name));
+  assert.equal(months.length, 1);
+  const archivedRole = team(dir, 'archive', 'roles', months[0], 'editor');
+  assert.ok(fs.existsSync(path.join(archivedRole, 'ROLE.md')), '角色文件随目录搬走');
+  const issue = read(path.join(archivedRole, 'inbox', 'archive', months[0], '001-ep3-rough-cut', 'ISSUE.md'));
+  assert.match(issue, /- 状态：已解决/, '示例里的交接单结了案');
+  assert.ok(issue.includes('已解决：粗剪 v1 已出，放在 refs/cut-ep3-v1.md'));
+  assert.ok(!read(team(dir, 'TEAM.md')).includes('`editor`'), '名册里没有它了');
+  assert.doesNotMatch(read(team(dir, 'BRIEF.md')), /editor/, '刷新后的速览里没有它了');
+  assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演'));
+  assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /共有 1 个角色：\n- director/);
   assert.equal(run(['check', '--project', dir]).code, 0);
 });

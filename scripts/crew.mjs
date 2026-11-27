@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // agent-crew 的本地管理脚本：零第三方依赖，只用 Node 24 自带模块。
-// 本段支持的子命令：init、role add、role list、brief、check。
-// 角色归档、交接单（inbox）、导入导出、手艺包仍是后续计划，这里不实现，也不假装检查。
+// 本段支持的子命令：init、role add/list/archive、brief、inbox file/status/archive、check。
+// 项目打包导入、手艺包、memloom 联动仍是后续计划，这里不实现，也不假装检查。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,13 +57,26 @@ const USAGE = `用法：node scripts/crew.mjs <子命令> [参数]
   role list --project <目录>
       列出 TEAM.md 名册里的角色。
 
+  role archive --project <目录> <角色名>
+      归档不再需要的角色：整个角色目录移到 .team/archive/roles/YYYY-MM/<角色名>/（原样保留），并从 TEAM.md 名册去掉。
+      还有「待处理/处理中」交接单的角色会拒绝归档；同一个月重复归档同名角色会加 -2、-3 序号，绝不覆盖旧档。
+
   brief --project <目录> [--write]
       汇总项目速览。默认只打印不写文件；加 --write 才刷新 .team/BRIEF.md，并原样保留人工维护的核心红线区。
 
-  check --project <目录>
-      离线自检：manifest、名册与 roles/ 目录是否一致、BRIEF/STATE 体积、CRAFT 条数、FACTS 编号与日期。
-      全部通过返回 0，有问题返回 1 并逐条列出。`;
+  inbox file --project <目录> --to <收件角色> --from <提单角色> --slug <标识> --title <标题> --body <交接正文>
+      给项目里的另一个角色提交接单：在收件角色的 .team/roles/<角色名>/inbox/ 下取号建单，首次提单才建交接区。
+      编号只增不减，归档后也不复用。标题写成一行的中文短句；正文可以多行，原样保存，不会被执行或当成命令。
 
+  inbox status --project <目录> --role <收件角色> <编号> --state <pending|in-progress|resolved|returned> [--note <说明>]
+      推进交接单：待处理 → 处理中 → 已解决/已退回，只能往前走；改成已解决或已退回时必须用 --note 写清结果。
+
+  inbox archive --project <目录> --role <收件角色> <编号>
+      把已解决/已退回的交接单整夹移进 inbox/archive/YYYY-MM/（ISSUE.md 和附件原样保留），并从 ACTIVE.md 去掉这一行。
+
+  check --project <目录>
+      离线自检：manifest、名册与 roles/ 目录是否一致、BRIEF/STATE 体积、CRAFT 条数、FACTS 编号与日期，
+      以及已经启用的交接区（断链、状态不一致、编号重复）。全部通过返回 0，有问题返回 1 并逐条列出。`;
 // ---------------------------------------------------------------- 基础工具
 
 class CrewError extends Error {}
@@ -1018,6 +1031,10 @@ function cmdCheck(argv) {
     if (!onlyDirs.length && !onlyRoster.length) passed.push('- 名册与 roles/ 目录一致');
   }
 
+  // 交接区只在角色目录下真的出现了 inbox/ 才检查；没有交接区的项目不多提一句
+  for (const slug of dirSlugs) checkInbox(path.join(roles, slug, 'inbox'), `roles/${slug}/inbox`, problems, passed);
+  checkRoleArchive(team, problems, passed);
+
   const factsStats = lstat(facts);
   if (factsStats && factsStats.isSymbolicLink()) problems.push('.team/FACTS.md 是符号链接。');
   else if (factsStats && !factsStats.isFile()) problems.push('.team/FACTS.md 不是普通文件。');
@@ -1040,6 +1057,1029 @@ function cmdCheck(argv) {
   }
 }
 
+// ---------------------------------------------------------------- 交接单（inbox）与角色归档
+// 设计 §3.2 E：交接区放在收件角色的 .team/roles/<角色名>/inbox/ 下，首次提单才创建。
+// 这几条命令一次要改两处以上的文件，所以统一走「项目锁 + 失败回滚」；其它单文件命令不受影响。
+
+const INBOX_START = '<!-- crew:inbox:start -->';
+const INBOX_END = '<!-- crew:inbox:end -->';
+const ISSUE_HEAD_START = '<!-- crew:issue:head:start -->';
+const ISSUE_HEAD_END = '<!-- crew:issue:head:end -->';
+const RECORDS_HEADING = '## 处理记录';
+
+const STATE_LABELS = { pending: '待处理', 'in-progress': '处理中', resolved: '已解决', returned: '已退回' };
+const STATE_KEYS = new Map(Object.entries(STATE_LABELS).map(([key, label]) => [label, key]));
+const TERMINAL_KEYS = new Set(['resolved', 'returned']);
+
+const ISSUE_TITLE_MAX = 80;
+const NOTE_MAX = 500;
+const LOCK_FILE = '.crew.lock';
+const LOCK_WAIT_MS = 5000;
+const LOCK_POLL_MS = 40;
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const ITEM_DIR_RE = /^(\d{3,})-(.+)$/;
+const HEAD_LINE_RE = /^(下一个序号[：:]\s*)(\d+)\s*$/;
+const ROW_NUMBER_RE = /^\s*\d+\s*$/;
+const ISSUE_FIELD_RE = /^-\s*([^\s：:]+)[：:]\s*(.*?)\s*$/;
+
+const pad2 = (value) => String(value).padStart(2, '0');
+const itemNumber = (number) => String(number).padStart(3, '0');
+const stripCr = (line) => (line.endsWith('\r') ? line.slice(0, -1) : line);
+const eolOf = (line) => (line.endsWith('\r') ? '\r' : '');
+
+function localDate(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function localStamp(date = new Date()) {
+  return `${localDate(date)} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+// 受控目录：不存在可以（还没建）；存在就必须是真实目录，符号链接和别的形态一律拒绝
+function guardDir(target, what) {
+  const stats = guardNoSymlink(target, what);
+  if (stats && !stats.isDirectory()) fail(`${what}（${target}）不是目录，脚本不会把它当成目录来读写；未改动任何文件。`);
+  return stats;
+}
+
+// 受控文件：不存在就是还没有；存在就必须是普通文件
+function guardPlainFile(target, what) {
+  const stats = guardNoSymlink(target, what);
+  if (stats && !stats.isFile()) fail(`${what}（${target}）不是普通文件，脚本不会读它，也不会覆盖它；未改动任何文件。`);
+  return stats;
+}
+
+// 按没被反斜杠转义的竖线切表格行，格子保留原文（不裁空白、不还原转义）：改某一格时其余字节原样放回
+function rawCells(line) {
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (char === '\\' && i + 1 < line.length) {
+      current += char + line[i + 1];
+      i += 1;
+    } else if (char === '|') {
+      cells.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  cells.push(current);
+  return cells;
+}
+
+const cellText = (raw) => raw.trim().replace(/\\(.)/g, '$1');
+
+// ---------------------------------------------------------------- 项目锁
+// 同一项目里会改交接数据的命令（inbox file/status/archive、role archive）串行执行，取号只在持锁期间发生。
+// 锁就是 .team/.crew.lock 一个文件：用「独占新建」抢到才算持锁，里面记着持有进程的 pid 和开始时间。
+// 抢不到就隔一小会儿再试；等太久就报错退出，绝不绕过锁硬写。
+// 脚本只删自己抢到的锁（pid 和开始时间都对得上才删），从不自动清掉别人留下的锁：锁里记的进程已经不在了，
+// 也只是立即拒绝并告诉人怎么处理。自动接管看起来省事，但两个等待者同时判定「残留」时会误删对方刚抢到的新锁，
+// 互斥就不可靠了。只对同一台机器上的命令有效。
+
+// 因为锁而拒绝时给人看的处理顺序
+const LOCK_RECOVERY = '① 确认现在没有 crew 命令在运行；② 移除 .team/.crew.lock；③ 先运行 crew check 核对交接单和名册；④ 再重试这条命令。';
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// 看锁是谁持有的：alive＝那个进程还在；ended＝记着的进程已经不在了；
+// unknown＝内容读不懂或 pid 不合法（可能正写到一半，也可能被人改过），不能当成已经结束
+function lockOwner(file) {
+  let data = null;
+  try {
+    data = JSON.parse(readText(file));
+  } catch {
+    // 读不到或读不懂
+  }
+  if (!data || !Number.isInteger(data.pid) || data.pid <= 0) {
+    return { state: 'unknown', pid: null, started: null, text: '锁文件内容读不懂，不知道是哪个进程留下的' };
+  }
+  const pid = data.pid;
+  const started = typeof data.started === 'string' ? data.started : null;
+  const text = `进程 ${pid}${started ? `，${started} 开始` : ''}，${typeof data.command === 'string' ? data.command : 'crew 命令'}`;
+  let alive = true;
+  try {
+    process.kill(pid, 0); // 0 号信号只做存在性探测，不会真的发信号
+  } catch (error) {
+    alive = error.code !== 'ESRCH';
+  }
+  return { state: alive ? 'alive' : 'ended', pid, started, text };
+}
+
+// 只释放自己持有的锁：锁里记的 pid 和开始时间都和这次写进去的一致才删
+function releaseLock(file, mine) {
+  let data = null;
+  try {
+    data = JSON.parse(readText(file));
+  } catch {
+    // 已经被删了或读不懂
+  }
+  if (!data || data.pid !== mine.pid || data.started !== mine.started) return false;
+  try {
+    fs.unlinkSync(file);
+  } catch (error) {
+    note(`警告：锁文件 ${file} 没能删掉（${error.message}）；这个项目里之后的交接命令会按提示处理。`);
+  }
+  return true;
+}
+
+// run() 返回要打印的提示文字；等锁释放、确认锁还是自己的以后才打印，
+// 这样不会出现「输出说成功、退出码却是失败」
+function withProjectLock(project, label, run) {
+  const file = path.join(project, '.team', LOCK_FILE);
+  const mine = { pid: process.pid, started: new Date().toISOString(), command: label };
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    let acquired = false;
+    try {
+      fs.writeFileSync(file, `${JSON.stringify(mine)}\n`, { flag: 'wx' });
+      acquired = true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    if (acquired) break;
+    const stats = lstat(file);
+    if (!stats) continue; // 刚好被释放了，再抢一次
+    if (!stats.isFile()) {
+      fail(`锁文件 ${file} 不是普通文件（是目录或符号链接），脚本不会动它，也不会改动项目里的任何文件。请按顺序处理：${LOCK_RECOVERY}`);
+    }
+    const owner = lockOwner(file);
+    if (owner.state === 'ended') {
+      fail(
+        `锁文件 ${file} 是上一次 crew 命令留下的（${owner.text}），那个进程已经不在了，上一次很可能没有做完。` +
+          `脚本不会自动清掉它，也没有改动任何文件。请按顺序处理：${LOCK_RECOVERY}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      fail(
+        owner.state === 'alive'
+          ? `另一个 crew 命令正在改这个项目的交接数据（${owner.text}），等了 ${LOCK_WAIT_MS / 1000} 秒还没结束。` +
+              `脚本不会绕过它硬写，也没有改动任何文件；等它结束再重试。它要是其实已经退出而锁还在，就按顺序处理：${LOCK_RECOVERY}`
+          : `等了 ${LOCK_WAIT_MS / 1000} 秒也没能拿到锁文件 ${file}：${owner.text}。` +
+              `脚本不会把读不懂的锁当成残留锁清掉，也没有改动任何文件。请按顺序处理：${LOCK_RECOVERY}`,
+      );
+    }
+    sleep(LOCK_POLL_MS);
+  }
+  let text;
+  let error = null;
+  try {
+    text = run();
+  } catch (caught) {
+    error = caught;
+  }
+  if (!releaseLock(file, mine)) {
+    const message = `锁文件 ${file} 在执行过程中被别的人或进程动过了，这次写入可能和别的命令撞在一起。请按顺序处理：${LOCK_RECOVERY}`;
+    if (error) note(`警告：${message}`);
+    else fail(message);
+  }
+  if (error) throw error;
+  if (text !== undefined) out(text);
+  return text;
+}
+
+// ---------------------------------------------------------------- 失败回滚
+// 一次命令里建了什么、换了什么、搬了什么都记下来；中途失败就按相反顺序撤回，不留半成品
+function runTx(run) {
+  const created = [];
+  const replaced = [];
+  const moved = [];
+  const tx = {
+    created,
+    // 替换已有文件之前先存一份原字节，回滚时原样写回
+    replace(file, content) {
+      const before = fs.readFileSync(file);
+      try {
+        writeAtomic(file, content);
+      } catch (error) {
+        // 没写成而且文件还是原样，就不用回滚它
+        if (!fs.readFileSync(file).equals(before)) replaced.push({ file, before });
+        throw error;
+      }
+      replaced.push({ file, before });
+    },
+    move(from, to) {
+      fs.renameSync(from, to);
+      moved.push({ from, to });
+    },
+  };
+  try {
+    return run(tx);
+  } catch (error) {
+    const errors = [];
+    for (const item of [...moved].reverse()) {
+      try {
+        fs.renameSync(item.to, item.from);
+      } catch (undoError) {
+        errors.push(`${item.to} 没能改回 ${item.from}：${undoError.message}`);
+      }
+    }
+    for (const item of [...replaced].reverse()) {
+      try {
+        writeAtomic(item.file, item.before);
+      } catch (undoError) {
+        errors.push(`${item.file} 没能写回原样：${undoError.message}`);
+      }
+    }
+    for (const target of [...created].reverse()) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch (undoError) {
+        errors.push(`${target} 没能删掉：${undoError.message}`);
+      }
+    }
+    if (errors.length) note(`回滚没能全部完成，请运行 crew check 核对：\n${errors.map((item) => `- ${item}`).join('\n')}`);
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------- ACTIVE.md
+// 标记之间：一行「下一个序号：N」加一张表格（编号｜标识｜状态｜标题｜来自｜提单日期）。
+// 脚本只做整行级别的增删改：改某一格时其它字节原样放回，CRLF 和你在行尾补的字都留着。
+
+function parseActive(text, label) {
+  const region = findRegion(text, INBOX_START, INBOX_END);
+  if (!region) {
+    fail(
+      `${label}/ACTIVE.md 里找不到成对的标记（${INBOX_START} 和 ${INBOX_END}），脚本分不清哪一部分归它维护；未改动任何文件。` +
+        '请把这两行标记补回 ACTIVE.md 再试。',
+    );
+  }
+  const headLines = [];
+  let next = NaN;
+  const rows = [];
+  let tableEnd = -1; // 最后一行以竖线开头的行号，新的一行插在它后面
+  for (let i = region.start + 1; i < region.end; i += 1) {
+    const raw = region.lines[i];
+    const line = stripCr(raw);
+    const head = HEAD_LINE_RE.exec(line);
+    if (head) {
+      headLines.push(i);
+      next = Number(head[2]);
+    }
+    if (!line.startsWith('|')) continue;
+    tableEnd = i;
+    const cells = rawCells(line);
+    if (!ROW_NUMBER_RE.test(cells[1] ?? '')) continue; // 表头和分隔线在这里跳过
+    if (cells.length < 8) {
+      fail(`${label}/ACTIVE.md 第 ${i + 1} 行是一张交接单，但表格列不够（要有 编号｜标识｜状态｜标题｜来自｜提单日期 六列）；未改动任何文件，请手工修好。`);
+    }
+    rows.push({
+      index: i,
+      cells,
+      eol: eolOf(raw),
+      number: Number(cells[1].trim()),
+      slug: cellText(cells[2]),
+      state: cells[3].trim(),
+      title: cellText(cells[4]),
+      from: cellText(cells[5]),
+      date: cells[6].trim(),
+    });
+  }
+  if (headLines.length !== 1) {
+    fail(`${label}/ACTIVE.md 的标记之间${headLines.length ? `有 ${headLines.length} 行` : '找不到'}「下一个序号：N」，脚本不敢据此取号；未改动任何文件，请手工修好。`);
+  }
+  if (!Number.isSafeInteger(next) || next < 1) fail(`${label}/ACTIVE.md 的「下一个序号」是 ${next}，应当是从 1 开始的整数；未改动任何文件，请手工修好。`);
+  if (tableEnd < 0) fail(`${label}/ACTIVE.md 的标记之间找不到表格（应有「编号｜标识｜状态…」表头和分隔线）；未改动任何文件，请手工修好。`);
+  const dup = findDuplicates(rows.map((row) => row.number));
+  if (dup.length) fail(`${label}/ACTIVE.md 里编号 ${dup.map(itemNumber).join('、')} 出现了不止一次，脚本分不清该操作哪一行；未改动任何文件，请手工核对。`);
+  return { lines: region.lines, headIndex: headLines[0], next, rows, tableEnd };
+}
+
+function readActive(inbox, label) {
+  const file = path.join(inbox, 'ACTIVE.md');
+  if (!guardPlainFile(file, `${label}/ACTIVE.md`)) {
+    fail(`${label}/ 里没有 ACTIVE.md，脚本不知道下一个编号是多少，不敢在这里提单或改状态；未改动任何文件。请运行 crew check 查看详情。`);
+  }
+  return { file, ...parseActive(readText(file), label) };
+}
+
+function renderRow(row) {
+  return `| ${itemNumber(row.number)} | ${row.slug} | ${row.state} | ${mdCell(row.title)} | ${row.from} | ${row.date} |`;
+}
+
+function renderActive({ title, slug, next, rows }) {
+  return [
+    `# ${title}（${slug}）的交接单`,
+    '',
+    '> 这一页由 `crew inbox` 维护：下面一对 `<!-- crew:inbox:... -->` 标记之间是「下一个序号」和还没结案的交接单表格，编号只增不减、归档后也不复用；标记之外的内容随手写。',
+    '> 状态只往前走：待处理 → 处理中 → 已解决 / 已退回。结案的单子用 `crew inbox archive` 整夹移进 `archive/YYYY-MM/`，平时只看这一页。',
+    '',
+    INBOX_START,
+    `下一个序号：${next}`,
+    '',
+    '| 编号 | 标识 | 状态 | 标题 | 来自 | 提单日期 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    ...rows.map(renderRow),
+    INBOX_END,
+    '',
+    '## 备注',
+    '',
+    '（随手写。）',
+    '',
+  ].join('\n');
+}
+
+// 下面几个「with…」都返回改好的解析对象（lines 已更新），几步可以串着做，最后用 activeText 拼回文件内容
+function withNextNumber(active, next) {
+  const lines = [...active.lines];
+  const raw = lines[active.headIndex];
+  lines[active.headIndex] = `${stripCr(raw).replace(HEAD_LINE_RE, `$1${next}`)}${eolOf(raw)}`;
+  return { ...active, lines };
+}
+
+function withInsertedRow(active, rowLine) {
+  const lines = [...active.lines];
+  lines.splice(active.tableEnd + 1, 0, `${rowLine}${eolOf(active.lines[active.tableEnd])}`);
+  return { ...active, lines };
+}
+
+const activeText = (active) => active.lines.join('\n');
+
+function withRowState(active, row, state) {
+  const cells = [...row.cells];
+  cells[3] = ` ${state} `;
+  const lines = [...active.lines];
+  lines[row.index] = `${cells.join('|')}${row.eol}`;
+  return lines.join('\n');
+}
+
+function withoutRow(active, row) {
+  return [...active.lines.slice(0, row.index), ...active.lines.slice(row.index + 1)].join('\n');
+}
+
+// ---------------------------------------------------------------- ISSUE.md
+// 头部一对标记里是六行「- 字段：值」，下面依次是「## 处理记录」「## 交接正文」「## 附件」。
+// 改状态只动头部「状态」那一行，并在「## 处理记录」末尾追加一行；正文、附件和你补写的行原样不动。
+
+function parseIssue(text, label) {
+  const region = findRegion(text, ISSUE_HEAD_START, ISSUE_HEAD_END);
+  if (!region) fail(`${label} 里找不到成对的头部标记（${ISSUE_HEAD_START} 和 ${ISSUE_HEAD_END}），脚本分不清状态写在哪；未改动任何文件。`);
+  const fields = new Map();
+  const repeated = [];
+  let stateIndex = -1;
+  for (let i = region.start + 1; i < region.end; i += 1) {
+    const match = ISSUE_FIELD_RE.exec(stripCr(region.lines[i]));
+    if (!match) continue;
+    if (fields.has(match[1])) repeated.push(match[1]);
+    fields.set(match[1], match[2]);
+    if (match[1] === '状态') stateIndex = i;
+  }
+  if (repeated.length) fail(`${label} 的头部里「${repeated[0]}」写了不止一次，脚本分不清以哪个为准；未改动任何文件，请手工修好。`);
+  const missing = ['编号', '标识', '状态', '来自', '提给', '提单日期'].filter((name) => !fields.has(name));
+  if (missing.length) fail(`${label} 的头部缺少「${missing.join('」「')}」；未改动任何文件，请手工修好。`);
+  return { lines: region.lines, stateIndex, number: Number(fields.get('编号')), slug: fields.get('标识'), state: fields.get('状态') };
+}
+
+function renderIssue({ number, slug, title, from, to, date, body }) {
+  return [
+    `# ${itemNumber(number)}：${title}`,
+    '',
+    ISSUE_HEAD_START,
+    `- 编号：${itemNumber(number)}`,
+    `- 标识：${slug}`,
+    `- 状态：${STATE_LABELS.pending}`,
+    `- 来自：${from}`,
+    `- 提给：${to}`,
+    `- 提单日期：${date}`,
+    ISSUE_HEAD_END,
+    '',
+    RECORDS_HEADING,
+    '',
+    '（`crew inbox status` 每次推进状态都在这里追加一行；自己补写的行脚本不会删。）',
+    '',
+    '## 交接正文',
+    '',
+    body.replace(/\n$/, ''), // 正文原样，只去掉末尾那一个换行，免得和下面的空行叠成两个空行
+    '',
+    '## 附件',
+    '',
+    '（有附件就放进本目录，在这里写一句是什么、给谁用。）',
+    '',
+  ].join('\n');
+}
+
+function withIssueState(issue, state) {
+  const lines = [...issue.lines];
+  const raw = lines[issue.stateIndex];
+  lines[issue.stateIndex] = `${stripCr(raw).replace(/^(-\s*状态[：:]\s*).*$/, `$1${state}`)}${eolOf(raw)}`;
+  return lines.join('\n');
+}
+
+// 记录插在「## 处理记录」这一节最后一个非空行之后；没有这一节就在文件末尾补一个
+function withRecord(text, record) {
+  const lines = text.split('\n');
+  const heading = lines.findIndex((line) => stripCr(line).trim() === RECORDS_HEADING);
+  if (heading < 0) return `${text.endsWith('\n') ? text : `${text}\n`}\n${RECORDS_HEADING}\n\n${record}\n`;
+  let end = heading + 1;
+  while (end < lines.length && !/^#{1,6}\s/.test(stripCr(lines[end]))) end += 1;
+  let last = end - 1;
+  while (last > heading && stripCr(lines[last]).trim() === '') last -= 1;
+  const copy = [...lines];
+  copy.splice(last + 1, 0, `${record}${eolOf(lines[heading])}`);
+  return copy.join('\n');
+}
+
+// ---------------------------------------------------------------- 路径与编号
+
+function inboxPaths(project, slug) {
+  const inbox = path.join(project, '.team', 'roles', slug, 'inbox');
+  return { inbox, archive: path.join(inbox, 'archive') };
+}
+
+// 这个角色名是不是已经归档过了；是就返回归档位置（按 .team/… 的写法），只用来把提示说清楚。这里只读目录名，读不了就当没归档
+function archivedRolePath(project, slug) {
+  try {
+    const top = path.join(project, '.team', 'archive');
+    const root = path.join(top, 'roles');
+    for (const dir of [top, root]) {
+      const stats = lstat(dir);
+      if (!stats || stats.isSymbolicLink() || !stats.isDirectory()) return null;
+    }
+    for (const month of fs.readdirSync(root)) {
+      if (!MONTH_RE.test(month)) continue;
+      const monthDir = path.join(root, month);
+      const stats = lstat(monthDir);
+      if (!stats || stats.isSymbolicLink() || !stats.isDirectory()) continue;
+      const name = fs.readdirSync(monthDir).find((entry) => entry === slug || entry.startsWith(`${slug}-`));
+      if (name) return `.team/archive/roles/${month}/${name}`;
+    }
+  } catch {
+    // 只是为了提示更清楚，查不到就算了
+  }
+  return null;
+}
+
+function requireRoleDir(project, slug) {
+  const { roles } = teamPaths(project);
+  guardRolesDir(roles);
+  if (guardDir(path.join(roles, slug), `角色目录 .team/roles/${slug}`)) return;
+  const archivedAt = archivedRolePath(project, slug);
+  fail(
+    archivedAt
+      ? `角色「${slug}」已经归档（在 ${archivedAt}/ 下），不能再给它提单或改它的交接单；未改动任何文件。`
+      : `角色「${slug}」在 .team/roles/ 下没有目录（还没用 crew role add 创建），未改动任何文件。`,
+  );
+}
+
+function roleArg(value, label) {
+  const token = singleLine(value, label, { max: SLUG_MAX });
+  if (!SLUG_RE.test(token) || RESERVED_SLUGS.has(token)) {
+    fail(`${label}「${token}」不是合法的角色名。角色名只能用小写英文字母、数字和短横线，例如 backend、editor；inbox、archive 这样的保留词不能用。`);
+  }
+  return token;
+}
+
+function numberArg(value) {
+  if (!/^\d{1,6}$/.test(value) || Number(value) < 1) fail(`交接单编号「${value}」不对，应当是 ACTIVE.md 里的数字编号，例如 001（写 1 也行）。`);
+  return Number(value);
+}
+
+function cleanBody(value) {
+  if (value === undefined || value === true) usage('inbox file 需要用 --body 写交接正文');
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) fail('--body 里有控制字符，请去掉再提单。');
+  const body = value.replace(/\r\n?/g, '\n'); // 行尾统一成 LF，内容一字不改
+  if (!body.trim()) fail('--body 不能为空。');
+  return body;
+}
+
+// 名册里的岗位名称，只用来给新建的交接区起标题；名册读不了就用角色名
+function roleTitle(project, slug) {
+  const { teamMd } = teamPaths(project);
+  const stats = lstat(teamMd);
+  if (!stats || !stats.isFile() || stats.isSymbolicLink()) return slug;
+  const rows = parseRoster(readText(teamMd)) ?? [];
+  return rows.find((row) => row.slug === slug)?.title ?? slug;
+}
+
+// 某个目录下所有「数字-…」开头的条目用掉的编号（宽松匹配，宁多勿漏，免得撞号）
+function collectNumbers(dir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  return entries.map((entry) => /^(\d+)-/.exec(entry.name)).filter(Boolean).map((match) => Number(match[1]));
+}
+
+// 归档月份目录逐层守住符号链接和非目录
+function archiveMonths(archive, label) {
+  if (!guardDir(archive, `${label}/archive 目录`)) return [];
+  return fs.readdirSync(archive).map((name) => ({ name, dir: path.join(archive, name) })).filter((month) => guardDir(month.dir, `${label}/archive/${month.name}`));
+}
+
+// 这个交接区里已经用掉的编号：表格、活动目录、各月归档目录
+function usedNumbers(inbox, archive, active, label) {
+  const numbers = [...active.rows.map((row) => row.number), ...collectNumbers(inbox)];
+  for (const month of archiveMonths(archive, label)) numbers.push(...collectNumbers(month.dir));
+  return numbers;
+}
+
+// 一个交接区里用过的最大编号：给「角色归档后重建，编号也不回头」用。
+// 旧 ACTIVE.md 的「下一个序号」比实际用到的编号大时（上次取号后崩在半路），按「下一个序号 - 1」算，宁可跳过也不撞
+function inboxFloor(inbox) {
+  let floor = 0;
+  const activeStats = lstat(path.join(inbox, 'ACTIVE.md'));
+  if (activeStats && activeStats.isFile()) {
+    try {
+      floor = Math.max(floor, parseActive(readText(path.join(inbox, 'ACTIVE.md')), 'ACTIVE.md').next - 1);
+    } catch (error) {
+      if (!(error instanceof CrewError)) throw error;
+    }
+  }
+  for (const number of collectNumbers(inbox)) floor = Math.max(floor, number);
+  const archive = path.join(inbox, 'archive');
+  const archiveStats = lstat(archive);
+  if (archiveStats && archiveStats.isDirectory()) {
+    for (const name of fs.readdirSync(archive)) {
+      const stats = lstat(path.join(archive, name));
+      if (stats && stats.isDirectory()) for (const number of collectNumbers(path.join(archive, name))) floor = Math.max(floor, number);
+    }
+  }
+  return floor;
+}
+
+// 角色名以前归档过（同月重复归档会带 -2、-3 序号）的话，旧交接区用过的编号不能再用
+function archivedInboxFloor(project, slug) {
+  const top = path.join(project, '.team', 'archive');
+  if (!guardDir(top, '.team/archive 目录')) return 0;
+  const root = path.join(top, 'roles');
+  if (!guardDir(root, '.team/archive/roles 目录')) return 0;
+  let floor = 0;
+  for (const name of fs.readdirSync(root)) {
+    const monthDir = path.join(root, name);
+    if (!guardDir(monthDir, `.team/archive/roles/${name}`)) continue;
+    for (const archived of fs.readdirSync(monthDir)) {
+      if (archived !== slug && !archived.startsWith(`${slug}-`)) continue;
+      if (guardDir(path.join(monthDir, archived, 'inbox'), `.team/archive/roles/${name}/${archived}/inbox`)) {
+        floor = Math.max(floor, inboxFloor(path.join(monthDir, archived, 'inbox')));
+      }
+    }
+  }
+  return floor;
+}
+
+// 按编号找交接单：表格那一行、对应目录、ISSUE.md 三样都得在，缺一个就是断链，先拒绝
+function locateEntry(inbox, archive, active, number, label, verb) {
+  const matches = active.rows.filter((row) => row.number === number);
+  if (!matches.length) {
+    for (const entry of fs.readdirSync(inbox, { withFileTypes: true })) {
+      const match = ITEM_DIR_RE.exec(entry.name);
+      if (match && Number(match[1]) === number) {
+        fail(`${label}/${entry.name} 这个目录在，但 ACTIVE.md 里没有编号 ${itemNumber(number)} 这一行（上次提单可能没写完）；脚本不敢${verb}它，请先运行 crew check 核对。`);
+      }
+    }
+    for (const month of archiveMonths(archive, label)) {
+      for (const entry of fs.readdirSync(month.dir, { withFileTypes: true })) {
+        const match = ITEM_DIR_RE.exec(entry.name);
+        if (match && Number(match[1]) === number) fail(`编号 ${itemNumber(number)}（${match[2]}）已经归档在 ${label}/archive/${month.name}/ 下了，不能再${verb}。`);
+      }
+    }
+    fail(`${label}/ACTIVE.md 里找不到编号 ${itemNumber(number)} 的交接单。`);
+  }
+  if (matches.length > 1) fail(`${label}/ACTIVE.md 里编号 ${itemNumber(number)} 出现了不止一次，脚本分不清该${verb}哪一行；未改动任何文件，请手工核对。`);
+  const row = matches[0];
+  const dirName = `${itemNumber(number)}-${row.slug}`;
+  const itemDir = path.join(inbox, dirName);
+  if (!guardDir(itemDir, `${label}/${dirName} 目录`)) {
+    fail(`${label}/ACTIVE.md 里有编号 ${itemNumber(number)} 这一行，但目录 ${dirName}/ 不存在（断链）；脚本不敢${verb}它，请先运行 crew check 核对。`);
+  }
+  const issueFile = path.join(itemDir, 'ISSUE.md');
+  if (!guardPlainFile(issueFile, `${label}/${dirName}/ISSUE.md`)) fail(`${label}/${dirName}/ 里没有 ISSUE.md，脚本不知道它是什么状态；请先运行 crew check 核对。`);
+  return { row, dirName, itemDir, issueFile };
+}
+
+function readIssue(issueFile, row, label) {
+  const issue = parseIssue(readText(issueFile), label);
+  if (issue.number !== row.number || issue.slug !== row.slug) {
+    fail(`${label} 的头部写的是编号 ${itemNumber(issue.number)}、标识 ${issue.slug}，ACTIVE.md 那一行却是编号 ${itemNumber(row.number)}、标识 ${row.slug}；两处对不上，未改动任何文件，请手工核对。`);
+  }
+  return issue;
+}
+
+// 还没结案的交接单：ACTIVE.md 的状态或 ISSUE.md 的状态只要有一个不是终态就算
+function openItems(project, slug) {
+  const inbox = path.join(project, '.team', 'roles', slug, 'inbox');
+  if (!guardDir(inbox, `roles/${slug}/inbox 目录`)) return [];
+  const label = `roles/${slug}/inbox`;
+  const active = readActive(inbox, label);
+  const open = [];
+  for (const row of active.rows) {
+    const states = [row.state];
+    const issueFile = path.join(inbox, `${itemNumber(row.number)}-${row.slug}`, 'ISSUE.md');
+    const stats = lstat(issueFile);
+    if (stats && stats.isFile()) states.push(parseIssue(readText(issueFile), `${label}/${itemNumber(row.number)}-${row.slug}/ISSUE.md`).state);
+    if (states.some((state) => !TERMINAL_KEYS.has(STATE_KEYS.get(state) ?? ''))) open.push({ number: row.number, state: row.state });
+  }
+  return open;
+}
+
+// ---------------------------------------------------------------- inbox file
+
+function cmdInboxFile(argv) {
+  const { opts, positional } = parseArgs(argv, ['project', 'to', 'from', 'slug', 'title', 'body']);
+  assertNoPositional(positional, 'inbox file');
+  const project = resolveProject(opts.project);
+  const to = roleArg(opts.to, '--to');
+  const from = roleArg(opts.from, '--from');
+  const slug = validToken(opts.slug, '--slug');
+  const title = singleLine(opts.title, '--title', { max: ISSUE_TITLE_MAX });
+  const body = cleanBody(opts.body);
+  requireInitialized(project);
+
+  withProjectLock(project, 'inbox file', () => runTx((tx) => {
+    // 收件人、提单人还在不在，要等拿到锁以后再看：锁外预检会用到过时的结果（对方可能刚把这个角色归档了）
+    requireRoleDir(project, to);
+    requireRoleDir(project, from);
+    const label = `roles/${to}/inbox`;
+    const { inbox, archive } = inboxPaths(project, to);
+    const inboxStats = guardDir(inbox, `${label} 目录`);
+    const active = inboxStats ? readActive(inbox, label) : null;
+    const used = active ? usedNumbers(inbox, archive, active, label) : [];
+    // 角色归档过又重建的话，从旧交接区用过的最大编号往后接，绝不回头
+    const next = active ? active.next : Math.max(1, archivedInboxFloor(project, to) + 1);
+    const max = Math.max(0, ...used);
+    if (next <= max) {
+      fail(`${label} 的「下一个序号」是 ${next}，不比已经用过的编号 ${max} 大，再提单会撞号。脚本不会自己改号，请先按 crew check 的提示手工核对 ACTIVE.md 和目录。`);
+    }
+    const dirName = `${itemNumber(next)}-${slug}`;
+    if (lstat(path.join(inbox, dirName))) fail(`${label}/${dirName} 已经存在，和这次要用的编号撞上了；未改动任何文件，请先运行 crew check 核对。`);
+    const date = localDate();
+    if (!inboxStats) {
+      fs.mkdirSync(inbox);
+      tx.created.push(inbox);
+    }
+    fs.mkdirSync(path.join(inbox, dirName));
+    tx.created.push(path.join(inbox, dirName));
+    // 先把交接单写完整，再登记到 ACTIVE.md：活动列表里出现的都是已经落盘的单子
+    writeNew(path.join(inbox, dirName, 'ISSUE.md'), renderIssue({ number: next, slug, title, from, to, date, body }));
+    const row = { number: next, slug, state: STATE_LABELS.pending, title, from, date };
+    if (active) tx.replace(active.file, activeText(withInsertedRow(withNextNumber(active, next + 1), renderRow(row))));
+    else writeNew(path.join(inbox, 'ACTIVE.md'), renderActive({ title: roleTitle(project, to), slug: to, next: next + 1, rows: [row] }));
+
+    return [
+      `已给 ${to} 提交接单 ${itemNumber(next)}（待处理）：`,
+      `- .team/${label}/${dirName}/ISSUE.md`,
+      `- 标题：${title}；来自：${from}`,
+      `${inboxStats ? '- 已登记到' : '- 首次提单，已新建交接区和'} .team/${label}/ACTIVE.md（下一个序号：${next + 1}）`,
+    ].join('\n');
+  }));
+}
+
+// ---------------------------------------------------------------- inbox status
+
+function cmdInboxStatus(argv) {
+  const { opts, positional } = parseArgs(argv, ['project', 'role', 'state', 'note']);
+  if (positional.length !== 1) usage('inbox status 的写法：inbox status --project <目录> --role <收件角色> <编号> --state <pending|in-progress|resolved|returned> [--note <说明>]');
+  const project = resolveProject(opts.project);
+  const role = roleArg(opts.role, '--role');
+  const number = numberArg(positional[0]);
+  const state = opts.state === undefined || opts.state === true ? '' : String(opts.state);
+  if (!(state in STATE_LABELS)) {
+    usage(`inbox status 需要用 --state 指定新状态，只能是 pending（待处理）、in-progress（处理中）、resolved（已解决）、returned（已退回），收到的是「${state}」。`);
+  }
+  const note = opts.note === undefined || opts.note === true ? '' : singleLine(opts.note, '--note', { max: NOTE_MAX });
+  requireInitialized(project);
+  requireRoleDir(project, role);
+
+  withProjectLock(project, 'inbox status', () => runTx((tx) => {
+    const label = `roles/${role}/inbox`;
+    const { inbox, archive } = inboxPaths(project, role);
+    if (!guardDir(inbox, `${label} 目录`)) fail(`角色 ${role} 还没有交接区，没有任何交接单。`);
+    const active = readActive(inbox, label);
+    const { row, dirName, issueFile } = locateEntry(inbox, archive, active, number, label, '改状态');
+    const issue = readIssue(issueFile, row, `${label}/${dirName}/ISSUE.md`);
+    if (issue.state !== row.state) {
+      fail(`${label}：ACTIVE.md 记的状态是「${row.state}」，${dirName}/ISSUE.md 里是「${issue.state}」，两处不一致；脚本不敢改，未改动任何文件，请手工核对统一后再试。`);
+    }
+    const current = STATE_KEYS.get(issue.state);
+    if (!current) fail(`${dirName}/ISSUE.md 里的状态「${issue.state}」不认识，只能是待处理、处理中、已解决、已退回；未改动任何文件，请手工修好。`);
+    const target = STATE_LABELS[state];
+    if (TERMINAL_KEYS.has(current)) fail(`交接单 ${itemNumber(number)} 已经是「${issue.state}」，这是终态，不能再改成「${target}」。确实要重做，请重新提一张单。`);
+    if (current === 'in-progress' && state === 'pending') fail(`交接单 ${itemNumber(number)} 已经是「处理中」，不能退回「待处理」；状态只往前走，有新情况用 --note 补充说明。`);
+    if (current === state && !note) fail(`交接单 ${itemNumber(number)} 本来就是「${target}」，又没有用 --note 写说明，什么都不会改。`);
+    if (TERMINAL_KEYS.has(state) && !note) fail(`把交接单 ${itemNumber(number)} 改成「${target}」必须用 --note 写清结果（做了什么、证据在哪里），脚本不会替你编一句。`);
+
+    const record = `- ${localStamp()} ${target}${note ? `：${note}` : ''}`;
+    tx.replace(issueFile, withRecord(withIssueState(issue, target), record));
+    if (current !== state) tx.replace(active.file, withRowState(active, row, target));
+    return [
+      current === state
+        ? `交接单 ${itemNumber(number)}（${row.title}）：仍是「${target}」，补了一条说明`
+        : `交接单 ${itemNumber(number)}（${row.title}）：${issue.state} → ${target}`,
+      `- 处理记录：${record.slice(2)}`,
+      `- 已同步 .team/${label}/${dirName}/ISSUE.md${current === state ? '（状态没变，ACTIVE.md 不动）' : ` 和 .team/${label}/ACTIVE.md`}`,
+    ].join('\n');
+  }));
+}
+
+// ---------------------------------------------------------------- inbox archive
+
+function cmdInboxArchive(argv) {
+  const { opts, positional } = parseArgs(argv, ['project', 'role']);
+  if (positional.length !== 1) usage('inbox archive 的写法：inbox archive --project <目录> --role <收件角色> <编号>');
+  const project = resolveProject(opts.project);
+  const role = roleArg(opts.role, '--role');
+  const number = numberArg(positional[0]);
+  requireInitialized(project);
+  requireRoleDir(project, role);
+
+  withProjectLock(project, 'inbox archive', () => runTx((tx) => {
+    const label = `roles/${role}/inbox`;
+    const { inbox, archive } = inboxPaths(project, role);
+    if (!guardDir(inbox, `${label} 目录`)) fail(`角色 ${role} 还没有交接区，没有任何交接单。`);
+    const active = readActive(inbox, label);
+    const { row, dirName, itemDir, issueFile } = locateEntry(inbox, archive, active, number, label, '归档');
+    const issue = readIssue(issueFile, row, `${label}/${dirName}/ISSUE.md`);
+    if (issue.state !== row.state) {
+      fail(`${label}：ACTIVE.md 记的状态是「${row.state}」，${dirName}/ISSUE.md 里是「${issue.state}」，两处不一致；脚本不敢归档，未改动任何文件，请手工核对统一后再试。`);
+    }
+    if (!TERMINAL_KEYS.has(STATE_KEYS.get(issue.state) ?? '')) {
+      fail(`交接单 ${itemNumber(number)} 现在是「${issue.state}」，只有「已解决」或「已退回」的才能归档；请先用 crew inbox status 推进到终态并写清结果。`);
+    }
+    const month = localDate().slice(0, 7);
+    if (!guardDir(archive, `${label}/archive 目录`)) {
+      fs.mkdirSync(archive);
+      tx.created.push(archive);
+    }
+    const monthDir = path.join(archive, month);
+    if (!guardDir(monthDir, `${label}/archive/${month} 目录`)) {
+      fs.mkdirSync(monthDir);
+      tx.created.push(monthDir);
+    }
+    const target = path.join(monthDir, dirName);
+    if (lstat(target)) fail(`${label}/archive/${month}/${dirName} 已经有了，脚本不覆盖旧档；未改动任何文件，请先核对。`);
+    tx.move(itemDir, target);
+    tx.replace(active.file, withoutRow(active, row));
+    return [
+      `已归档交接单 ${itemNumber(number)}（${row.title}，${issue.state}）：`,
+      `- 整夹移到 .team/${label}/archive/${month}/${dirName}/（ISSUE.md、处理记录和附件原样保留）`,
+      `- 已从 .team/${label}/ACTIVE.md 去掉这一行（下一个序号不变：${active.next}，编号不回收）`,
+    ].join('\n');
+  }));
+}
+
+// ---------------------------------------------------------------- role archive
+
+function cmdRoleArchive(argv) {
+  const { opts, positional } = parseArgs(argv, ['project']);
+  if (positional.length !== 1) usage('role archive 的写法：role archive --project <目录> <角色名>');
+  const slug = positional[0];
+  validateSlug(slug);
+  const project = resolveProject(opts.project);
+  requireInitialized(project);
+  const { roles, teamMd } = teamPaths(project);
+  guardRolesDir(roles);
+
+  withProjectLock(project, 'role archive', () => runTx((tx) => {
+    const roleDir = path.join(roles, slug);
+    if (!guardDir(roleDir, `角色目录 .team/roles/${slug}`)) fail(`.team/roles/${slug} 目录不存在，没有可归档的东西；未改动任何文件。`);
+    // 先把名册和交接区的情况看清楚，任何一步不对都在搬目录之前停下
+    const { text: teamText, rows } = readRoster(project);
+    const open = openItems(project, slug);
+    if (open.length) {
+      fail(
+        `角色 ${slug} 还有 ${open.length} 张没结案的交接单（${open.map((item) => `${itemNumber(item.number)} ${item.state}`).join('、')}），不能归档。` +
+          '先用 crew inbox status 把它们推进到「已解决」或「已退回」并写清结果（不必急着 inbox archive，原记录会随角色一起搬走），再来归档角色。',
+      );
+    }
+    const top = path.join(project, '.team', 'archive');
+    const root = path.join(top, 'roles');
+    if (!guardDir(top, '.team/archive 目录')) {
+      fs.mkdirSync(top);
+      tx.created.push(top);
+    }
+    if (!guardDir(root, '.team/archive/roles 目录')) {
+      fs.mkdirSync(root);
+      tx.created.push(root);
+    }
+    const month = localDate().slice(0, 7);
+    const monthDir = path.join(root, month);
+    if (!guardDir(monthDir, `.team/archive/roles/${month} 目录`)) {
+      fs.mkdirSync(monthDir);
+      tx.created.push(monthDir);
+    }
+    // 同一个月重复归档同名角色：用 -2、-3 序号，绝不覆盖旧档
+    let name = slug;
+    for (let n = 2; lstat(path.join(monthDir, name)); n += 1) name = `${slug}-${n}`;
+    const target = path.join(monthDir, name);
+    tx.move(roleDir, target);
+    if (rows.some((row) => row.slug === slug)) {
+      tx.replace(teamMd, replaceRegion(teamText, ROSTER_START, ROSTER_END, renderRoster(rows.filter((row) => row.slug !== slug))));
+    }
+    const title = rows.find((row) => row.slug === slug)?.title;
+    return [
+      `已归档角色 ${slug}${title ? `（${title}）` : ''}：`,
+      `- 整个目录移到 .team/archive/roles/${month}/${name}/（ROLE.md、STATE.md、refs/、交接区等全部原样保留）`,
+      rows.some((row) => row.slug === slug) ? '- 已从 .team/TEAM.md 名册去掉它' : '- 名册里本来就没有它，TEAM.md 没动',
+      '- 速览要跟上就运行：crew brief --project <目录> --write',
+    ].join('\n');
+  }));
+}
+
+// ---------------------------------------------------------------- check：交接区与角色归档
+
+// 交接区自检：只在角色目录下真的出现了 inbox/ 才检查，没有就不提（按需启用，不建也不报）
+function checkInbox(inbox, label, problems, passed) {
+  const stats = lstat(inbox);
+  if (!stats) return false;
+  if (stats.isSymbolicLink()) {
+    problems.push(`${label} 是符号链接。`);
+    return true;
+  }
+  if (!stats.isDirectory()) {
+    problems.push(`${label} 不是目录。`);
+    return true;
+  }
+  const before = problems.length;
+  let active;
+  try {
+    active = readActive(inbox, label);
+  } catch (error) {
+    if (!(error instanceof CrewError)) throw error;
+    problems.push(error.message.replace(/；未改动任何文件。/g, '。'));
+    return true;
+  }
+  const where = new Map(); // 编号 → 出现在哪，用来查重
+  const seen = (number, place) => {
+    if (where.has(number)) problems.push(`${label} 里编号 ${itemNumber(number)} 重复：${where.get(number)}和${place}各有一份。`);
+    else where.set(number, place);
+  };
+  const checkIssue = (issueFile, what, expected) => {
+    const issueStats = lstat(issueFile);
+    if (!issueStats) {
+      problems.push(`${what} 缺少 ISSUE.md。`);
+      return;
+    }
+    if (issueStats.isSymbolicLink()) {
+      problems.push(`${what}/ISSUE.md 是符号链接。`);
+      return;
+    }
+    if (!issueStats.isFile()) {
+      problems.push(`${what}/ISSUE.md 不是普通文件。`);
+      return;
+    }
+    const text = readText(issueFile);
+    if (text.split(ISSUE_HEAD_START).length > 2) problems.push(`${what}/ISSUE.md 里出现了不止一处头部标记 ${ISSUE_HEAD_START}。`);
+    let issue;
+    try {
+      issue = parseIssue(text, `${what}/ISSUE.md`);
+    } catch (error) {
+      if (!(error instanceof CrewError)) throw error;
+      problems.push(error.message.replace(/；未改动任何文件。/g, '。'));
+      return;
+    }
+    if (issue.number !== expected.number || issue.slug !== expected.slug) {
+      problems.push(`${what}/ISSUE.md 头部写的是编号 ${itemNumber(issue.number)}、标识 ${issue.slug}，和目录名对不上。`);
+    }
+    const key = STATE_KEYS.get(issue.state);
+    if (!key) problems.push(`${what}/ISSUE.md 里的状态「${issue.state}」不认识，只能是待处理、处理中、已解决、已退回。`);
+    if (expected.state && issue.state !== expected.state) {
+      problems.push(`${what} 的状态两处不一致：ACTIVE.md 写「${expected.state}」，ISSUE.md 写「${issue.state}」。`);
+    }
+    if (expected.archived && key && !TERMINAL_KEYS.has(key)) problems.push(`${what} 已经在归档里，状态却还是「${issue.state}」。`);
+  };
+
+  for (const row of active.rows) {
+    if (!STATE_KEYS.has(row.state)) problems.push(`${label}/ACTIVE.md 里编号 ${itemNumber(row.number)} 的状态「${row.state}」不认识，只能是待处理、处理中、已解决、已退回。`);
+    seen(row.number, 'ACTIVE.md 表格');
+    const dirName = `${itemNumber(row.number)}-${row.slug}`;
+    if (!lstat(path.join(inbox, dirName))) problems.push(`${label}：ACTIVE.md 里有编号 ${itemNumber(row.number)} 这一行，但目录 ${dirName}/ 不存在（断链）。`);
+    else checkIssue(path.join(inbox, dirName, 'ISSUE.md'), `${label}/${dirName}`, { number: row.number, slug: row.slug, state: row.state });
+  }
+  for (const entry of fs.readdirSync(inbox, { withFileTypes: true })) {
+    if (entry.name === 'ACTIVE.md' || entry.name === 'archive') continue;
+    const what = `${label}/${entry.name}`;
+    if (entry.isSymbolicLink()) {
+      problems.push(`${what} 是符号链接。`);
+      continue;
+    }
+    if (!entry.isDirectory()) {
+      problems.push(`${what} 不是目录（inbox/ 下只放 ACTIVE.md、archive/ 和「编号-标识」的交接单目录）。`);
+      continue;
+    }
+    const match = ITEM_DIR_RE.exec(entry.name);
+    if (!match) {
+      problems.push(`${what} 的名字不是「编号-标识」的形态，例如 001-ep3-rough-cut。`);
+      continue;
+    }
+    const number = Number(match[1]);
+    const row = active.rows.find((item) => item.number === number);
+    if (!row) {
+      seen(number, `目录 ${entry.name}`);
+      problems.push(`${what} 这个目录没有登记在 ACTIVE.md 里（上次提单可能没写完，或者是手工放进来的）。`);
+      checkIssue(path.join(inbox, entry.name, 'ISSUE.md'), what, { number, slug: match[2] });
+    } else if (row.slug !== match[2]) {
+      problems.push(`${what}：ACTIVE.md 里编号 ${itemNumber(number)} 的标识是「${row.slug}」，目录名却是「${entry.name}」。`);
+    }
+  }
+
+  let archived = 0;
+  const archive = path.join(inbox, 'archive');
+  const archiveStats = lstat(archive);
+  if (archiveStats && archiveStats.isSymbolicLink()) problems.push(`${label}/archive 是符号链接。`);
+  else if (archiveStats && !archiveStats.isDirectory()) problems.push(`${label}/archive 不是目录。`);
+  else if (archiveStats) {
+    for (const month of fs.readdirSync(archive, { withFileTypes: true })) {
+      const what = `${label}/archive/${month.name}`;
+      if (month.isSymbolicLink()) {
+        problems.push(`${what} 是符号链接。`);
+        continue;
+      }
+      if (!month.isDirectory()) {
+        problems.push(`${what} 不是目录（archive/ 下只放 YYYY-MM 月份目录）。`);
+        continue;
+      }
+      if (!MONTH_RE.test(month.name)) problems.push(`${what} 这个归档月份目录的名字不对，应是 YYYY-MM，例如 2026-11。`);
+      for (const item of fs.readdirSync(path.join(archive, month.name), { withFileTypes: true })) {
+        const itemWhat = `${what}/${item.name}`;
+        if (item.isSymbolicLink()) {
+          problems.push(`${itemWhat} 是符号链接。`);
+          continue;
+        }
+        if (!item.isDirectory()) {
+          problems.push(`${itemWhat} 不是目录（月份目录下只放「编号-标识」的交接单目录）。`);
+          continue;
+        }
+        const match = ITEM_DIR_RE.exec(item.name);
+        if (!match) {
+          problems.push(`${itemWhat} 的名字不是「编号-标识」的形态。`);
+          continue;
+        }
+        archived += 1;
+        seen(Number(match[1]), `归档目录 ${month.name}/${item.name}`);
+        checkIssue(path.join(archive, month.name, item.name, 'ISSUE.md'), itemWhat, { number: Number(match[1]), slug: match[2], archived: true });
+      }
+    }
+  }
+
+  const max = Math.max(0, ...where.keys());
+  if (active.next <= max) problems.push(`${label} 的「下一个序号」是 ${active.next}，不比已经用过的编号 ${max} 大，再提单会撞号；请手工把 ACTIVE.md 里那一行改成 ${max + 1}。`);
+  passed.push(
+    problems.length === before
+      ? `- ${label}：未结 ${active.rows.length} 张，已归档 ${archived} 张，编号、目录与状态一致`
+      : `- ${label}：未结 ${active.rows.length} 张，已归档 ${archived} 张（这一处发现 ${problems.length - before} 个问题，见下面）`,
+  );
+  return true;
+}
+
+// 归档角色的目录只看形态：.team/archive/roles/YYYY-MM/<角色名>[-N]/
+function checkRoleArchive(team, problems, passed) {
+  const top = path.join(team, 'archive');
+  const topStats = lstat(top);
+  if (!topStats) return;
+  if (topStats.isSymbolicLink()) {
+    problems.push('.team/archive 是符号链接。');
+    return;
+  }
+  if (!topStats.isDirectory()) {
+    problems.push('.team/archive 不是目录。');
+    return;
+  }
+  const root = path.join(top, 'roles');
+  const stats = lstat(root);
+  if (!stats) return;
+  if (stats.isSymbolicLink()) {
+    problems.push('.team/archive/roles 是符号链接。');
+    return;
+  }
+  if (!stats.isDirectory()) {
+    problems.push('.team/archive/roles 不是目录。');
+    return;
+  }
+  const names = [];
+  for (const month of fs.readdirSync(root, { withFileTypes: true })) {
+    const what = `.team/archive/roles/${month.name}`;
+    if (month.isSymbolicLink()) {
+      problems.push(`${what} 是符号链接。`);
+      continue;
+    }
+    if (!month.isDirectory()) {
+      problems.push(`${what} 不是目录（archive/roles/ 下只放 YYYY-MM 月份目录）。`);
+      continue;
+    }
+    if (!MONTH_RE.test(month.name)) problems.push(`${what} 这个归档月份目录的名字不对，应是 YYYY-MM，例如 2026-11。`);
+    for (const role of fs.readdirSync(path.join(root, month.name), { withFileTypes: true })) {
+      if (role.isSymbolicLink()) {
+        problems.push(`${what}/${role.name} 是符号链接。`);
+        continue;
+      }
+      if (!role.isDirectory()) {
+        problems.push(`${what}/${role.name} 不是目录（月份目录下只放归档的角色目录）。`);
+        continue;
+      }
+      names.push(`${month.name}/${role.name}`);
+    }
+  }
+  if (names.length) passed.push(`- 归档角色：${names.length} 个（${names.join('、')}）`);
+}
+
 // ---------------------------------------------------------------- 入口
 
 function main() {
@@ -1059,11 +2099,19 @@ function main() {
       const [sub, ...subRest] = rest;
       if (sub === 'add') return cmdRoleAdd(subRest);
       if (sub === 'list') return cmdRoleList(subRest);
-      return usage(`role 后面只支持 add 或 list，收到的是「${sub ?? '（空）'}」。`);
+      if (sub === 'archive') return cmdRoleArchive(subRest);
+      return usage(`role 后面只支持 add、list 或 archive，收到的是「${sub ?? '（空）'}」。`);
+    }
+    if (command === 'inbox') {
+      const [sub, ...subRest] = rest;
+      if (sub === 'file') return cmdInboxFile(subRest);
+      if (sub === 'status') return cmdInboxStatus(subRest);
+      if (sub === 'archive') return cmdInboxArchive(subRest);
+      return usage(`inbox 后面只支持 file、status 或 archive，收到的是「${sub ?? '（空）'}」。`);
     }
     if (command === 'brief') return cmdBrief(rest);
     if (command === 'check') return cmdCheck(rest);
-    return usage(`不认识的子命令「${command}」。本段只支持 init、role add、role list、brief、check。`);
+    return usage(`不认识的子命令「${command}」。现在支持 init、role add/list/archive、brief、inbox file/status/archive、check。`);
   } catch (error) {
     if (error instanceof CrewError) {
       note(`错误：${error.message}`);

@@ -83,11 +83,16 @@
     ├── BRIEF.md               # ★ 自动汇总的项目速览卡（≤ 2000 字：核心避坑 + 当前重点）
     ├── FACTS.md               #   跨角色共享的项目公共事实（按需创建，唯一事实源）
     ├── .mind.db               #   (.gitignore) 可选：装了 memloom 时用于语义检索与自动凝结
-    ├── inbox/                 #   跨角色任务交接区（按需启用）
+    ├── archive/               #   归档区（按需生成，只搬不改）
+    │   └── roles/YYYY-MM/<角色名>/   # 归档角色的整个目录（crew role archive）
     └── roles/
         └── <角色名>/           # 如 backend / director / editor
             ├── ROLE.md        # ★ 岗位职责、写边界、大白话写作纪律
             ├── STATE.md       # ★ 当下最新活状态（只留未结事项，结案即清出）
+            ├── inbox/         #   交给这个角色的交接单（按需启用，crew inbox 维护）
+            │   ├── ACTIVE.md  #     未结案清单 +「下一个序号」
+            │   ├── NNN-<标识>/ISSUE.md   # 一张交接单，附件放同一个目录
+            │   └── archive/YYYY-MM/      # 已结案的交接单整夹归档
             ├── CRAFT.md       #   本角色可复用手艺（≤ 30~40 条大白话，超限抽象合并）
             ├── DECISIONS.md   #   重要拍板记录与理由（按需创建）
             ├── LOG.md         #   历史流水记录（按需追加）
@@ -104,11 +109,11 @@
   - 项目内可开启 `.team/.mind.db`，让本项目角色的经历也能享受本地 0.6B 语义检索、后台自动凝结与过时淘汰，并自动刷新导出 `.team/BRIEF.md` 和 `CRAFT.md`；
   - 在具体项目里冒出的跨项目通用经验，可以直接升格回你的个人记忆层，带进下一个完全不同的项目。
 
-## 当前进度：第一条可用链路已经能跑
+## 当前进度：建队自检与角色交接两条链路已经能跑
 
-仓库现在提供最小可用的第一步（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`）、`role add` / `role list` 增列角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，离线回归是 `node --test tests/crew.test.mjs`。
+仓库现在提供两条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档、`check` 做离线自检（含已经启用的交接区）。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs`。
 
-这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）；角色归档、交接单（inbox）、项目打包与导入、手艺包、跨领域示例目录和 memloom 联动仍是后续计划，下文目录结构里对应的条目也还是规划。
+这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）；项目打包与导入、手艺包、跨领域示例目录和 memloom 联动仍是后续计划，下文目录结构里对应的条目也还是规划。
 
 ---
 
