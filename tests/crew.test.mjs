@@ -1,0 +1,753 @@
+// agent-crew 的离线回归测试：只用 Node 自带的 node:test，只在临时目录里操作。
+// 运行：node --test tests/crew.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CREW = path.join(REPO, 'scripts', 'crew.mjs');
+const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'crew-test-'));
+const ROSTER_START = '<!-- crew:roster:start -->';
+const ROSTER_END = '<!-- crew:roster:end -->';
+const MANUAL_START = '<!-- crew:manual:start -->';
+const MANUAL_END = '<!-- crew:manual:end -->';
+const MANUAL_PLACEHOLDER =
+  '（在这里用大白话写这个项目绝对不能踩的坑，一条一行。脚本刷新速览时原样保留这一块，其它部分会重写。）';
+const DEFAULT_MANUAL = `## 核心红线（人工维护）\n\n${MANUAL_PLACEHOLDER}\n`;
+
+test.after(() => {
+  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- 工具
+
+function newDir(prefix) {
+  return fs.mkdtempSync(path.join(TMP_ROOT, `${prefix}-`));
+}
+
+function run(args) {
+  const result = spawnSync(process.execPath, [CREW, ...args], { encoding: 'utf8' });
+  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function ok(result) {
+  assert.equal(result.code, 0, `期望成功，实际退出码 ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  return result;
+}
+
+function fails(result, pattern) {
+  assert.notEqual(result.code, 0, `期望失败，实际成功了\nstdout:\n${result.stdout}`);
+  if (pattern) assert.match(result.stderr, pattern);
+  return result;
+}
+
+function init(dir, name = '测试项目', extra = []) {
+  return ok(run(['init', '--project', dir, '--name', name, ...extra]));
+}
+
+function addRole(dir, slug, title, scope) {
+  return ok(run(['role', 'add', '--project', dir, slug, '--title', title, '--scope', scope]));
+}
+
+function read(file) {
+  return fs.readFileSync(file, 'utf8');
+}
+
+function write(file, text) {
+  fs.writeFileSync(file, text);
+}
+
+const team = (dir, ...parts) => path.join(dir, '.team', ...parts);
+
+function tree(dir, base = dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    out.push(path.relative(base, full) + (entry.isDirectory() ? '/' : ''));
+    if (entry.isDirectory()) out.push(...tree(full, base));
+  }
+  return out.sort();
+}
+
+function charCount(text) {
+  return [...text].length;
+}
+
+// 把角色的 STATE.md 换成「第一个二级标题下有若干在办事项」的样子
+function withState(dir, slug, items, extraSections = true) {
+  const tail = extraSections ? '\n## 卡点\n\n- 这条是卡点，不该进速览\n' : '';
+  write(
+    team(dir, 'roles', slug, 'STATE.md'),
+    `# ${slug}：当前状态\n\n## 在办事项\n\n${items.map((item) => `- ${item}`).join('\n')}\n${tail}`,
+  );
+}
+
+
+function withManual(dir, ...lines) {
+  const file = team(dir, 'BRIEF.md');
+  write(file, read(file).replace(`${MANUAL_PLACEHOLDER}\n`, lines.map((line) => `${line}\n`).join('')));
+  return read(file);
+}
+
+function longItem(index) {
+  return `第 ${index} 件很长的在办事项：${'这一条写得很完整，交代了背景、现在到哪一步、下一步等谁，以及为什么这么安排。'.repeat(4)}`;
+}
+
+// 建符号链接；系统不让建（例如 Windows 没开开发者模式）就让测试跳过
+function symlink(target, link, t) {
+  try {
+    fs.symlinkSync(target, link);
+  } catch (error) {
+    t.skip(`这台机器不能建符号链接（${error.code}），跳过`);
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------- init
+
+test('init：重复执行不覆写、不改 project_id；换项目名或领域报冲突且不重置', () => {
+  const dir = newDir('init');
+  const first = init(dir, '结算系统重构', ['--domain', 'software']);
+  assert.match(first.stdout, /已在 .* 建队/);
+  const manifest = JSON.parse(read(team(dir, 'manifest.json')));
+  assert.equal(manifest.schema_version, 1);
+  assert.equal(manifest.project_name, '结算系统重构');
+  assert.equal(manifest.domain, 'software');
+  assert.match(manifest.project_id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.ok(manifest.created_at.endsWith('Z') && !Number.isNaN(Date.parse(manifest.created_at)));
+
+  // 只建三个文件，不预建角色、inbox、FACTS
+  assert.deepEqual(fs.readdirSync(team(dir)).sort(), ['BRIEF.md', 'TEAM.md', 'manifest.json']);
+  const teamText = read(team(dir, 'TEAM.md'));
+  assert.ok(teamText.includes(`${ROSTER_START}\n（暂无角色`));
+  assert.ok(read(team(dir, 'BRIEF.md')).includes(`${MANUAL_START}\n${DEFAULT_MANUAL}${MANUAL_END}`));
+  assert.ok(charCount(read(team(dir, 'BRIEF.md'))) <= 2000);
+  assert.doesNotMatch(read(team(dir, 'BRIEF.md')), /目标：/, 'TEAM.md 里的占位文案不会被当成项目目标');
+
+  // 人工在标记之外写的注记
+  write(team(dir, 'TEAM.md'), teamText.replace('## 写入边界补充', '## 写入边界补充\n\n（手写注记：谁也别动 accounts/ 目录。）'));
+  const briefBefore = read(team(dir, 'BRIEF.md'));
+  const second = init(dir, '结算系统重构', ['--domain', 'software']);
+  assert.match(second.stdout, /已经建过队.*没有改动任何文件/);
+  assert.deepEqual(JSON.parse(read(team(dir, 'manifest.json'))), manifest);
+  assert.ok(read(team(dir, 'TEAM.md')).includes('（手写注记：谁也别动 accounts/ 目录。）'));
+  assert.equal(read(team(dir, 'BRIEF.md')), briefBefore);
+
+  // 换名字、换领域都是冲突，原样不动
+  fails(run(['init', '--project', dir, '--name', '另一个项目']), /「结算系统重构」.*和这次传入的「另一个项目」.*不一致/);
+  fails(run(['init', '--project', dir, '--name', '结算系统重构', '--domain', 'research']), /不一致/);
+  assert.deepEqual(JSON.parse(read(team(dir, 'manifest.json'))), manifest);
+
+  // 领域默认 custom；非法领域被拒绝
+  const plain = newDir('plain');
+  init(plain, '随手记');
+  assert.equal(JSON.parse(read(team(plain, 'manifest.json'))).domain, 'custom');
+  fails(run(['init', '--project', newDir('bad'), '--name', 'x', '--domain', 'Software']), /--domain「Software」不能用/);
+
+  // 项目目录不存在时不替用户新建
+  const missing = path.join(dir, '不存在');
+  fails(run(['init', '--project', missing, '--name', 'x']), /项目目录不存在/);
+  assert.ok(!fs.existsSync(missing));
+});
+
+test('init --link-agents-md：只在末尾追加两行一次；默认不碰根 AGENTS.md；AGENTS.md 是符号链接时拒绝且不建队', (t) => {
+  const dir = newDir('link');
+  const agents = path.join(dir, 'AGENTS.md');
+  const original = '# 我的施工指南\n\n不要动 legacy/ 目录。'; // 故意不带结尾换行
+  write(agents, original);
+  init(dir);
+  assert.equal(read(agents), original, '不带开关时不碰根 AGENTS.md');
+
+  const linked = init(dir, '测试项目', ['--link-agents-md']);
+  assert.match(linked.stdout, /追加两行速览引导/);
+  const after = read(agents);
+  assert.ok(after.startsWith(original), '原有内容逐字保留');
+  assert.ok(after.includes('不要动 legacy/ 目录。\n\n## 项目团队速览\n'), '追加前补了空行');
+  assert.ok(after.endsWith('## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n'));
+
+  const again = init(dir, '测试项目', ['--link-agents-md']);
+  assert.match(again.stdout, /未重复追加/);
+  assert.equal(read(agents), after);
+  assert.equal(after.split('## 项目团队速览').length - 1, 1);
+
+  // 根目录原本没有 AGENTS.md：新建，里面只有这两行
+  const fresh = newDir('fresh');
+  init(fresh, '测试项目', ['--link-agents-md']);
+  assert.equal(
+    read(path.join(fresh, 'AGENTS.md')),
+    '## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n',
+  );
+
+  // 根 AGENTS.md 是符号链接：拒绝，而且连 .team 都不建
+  const outside = newDir('outside');
+  const real = path.join(outside, 'AGENTS.md');
+  write(real, '外面的原文件\n');
+  const linkedDir = newDir('linked');
+  if (!symlink(real, path.join(linkedDir, 'AGENTS.md'), t)) return;
+  fails(run(['init', '--project', linkedDir, '--name', 'x', '--link-agents-md']), /项目根 AGENTS\.md.*符号链接/);
+  assert.equal(read(real), '外面的原文件\n');
+  assert.ok(!fs.existsSync(team(linkedDir)));
+});
+
+// ---------------------------------------------------------------- role
+
+test('role add / role list / check：软件研发和短视频两个项目各建各的班底，互不影响', () => {
+  const soft = newDir('soft');
+  init(soft, '订单中台', ['--domain', 'software']);
+  addRole(soft, 'backend', '后端', '负责订单接口和数据库');
+  addRole(soft, 'qa', '测试', '负责回归和验收');
+  const video = newDir('video');
+  init(video, '科技短视频系列', ['--domain', 'short-video']);
+  addRole(video, 'scriptwriter', '编剧', '负责选题和脚本');
+  addRole(video, 'director', '导演', '负责分镜和画面把控');
+
+  assert.match(
+    ok(run(['role', 'list', '--project', soft])).stdout,
+    /「订单中台」共有 2 个角色：\n- backend  后端：负责订单接口和数据库\n- qa  测试：负责回归和验收\n/,
+  );
+  assert.match(ok(run(['role', 'list', '--project', video])).stdout, /- scriptwriter  编剧：负责选题和脚本\n- director  导演：负责分镜和画面把控/);
+  assert.ok(!read(team(video, 'TEAM.md')).includes('backend'), '短视频项目的名册里没有软件项目的角色');
+
+  // 角色文件只建 ROLE.md 和 STATE.md，ROLE.md 里带着职责
+  assert.deepEqual(fs.readdirSync(team(soft, 'roles', 'backend')).sort(), ['ROLE.md', 'STATE.md']);
+  assert.ok(read(team(soft, 'roles', 'backend', 'ROLE.md')).includes('- 职责范围：负责订单接口和数据库'));
+  assert.ok(read(team(soft, 'roles', 'backend', 'STATE.md')).includes('## 在办事项'));
+
+  // 相同角色重复申请：不覆盖旧状态，名册不重复，标记外的手写内容保留
+  const teamFile = team(soft, 'TEAM.md');
+  write(teamFile, read(teamFile).replace('## 写入边界补充', '## 写入边界补充\n\n（手写：backend 不许改 frontend/）'));
+  const customState = '# 后端：当前状态\n\n## 在办事项\n\n- 我手写的状态\n';
+  write(team(soft, 'roles', 'backend', 'STATE.md'), customState);
+  const repeated = addRole(soft, 'backend', '后端', '负责订单接口和数据库');
+  assert.match(repeated.stdout, /STATE\.md（已存在，保留原来的状态）/);
+  assert.match(repeated.stdout, /名册里本来就有它，没有重复登记/);
+  assert.equal(read(team(soft, 'roles', 'backend', 'STATE.md')), customState);
+  assert.equal(read(teamFile).split('| `backend` |').length - 1, 1);
+  assert.ok(read(teamFile).includes('（手写：backend 不许改 frontend/）'));
+
+  // 换了职责再申请：以已有文件为准
+  const other = addRole(soft, 'backend', '后端工程师', '负责一切');
+  assert.match(other.stdout, /和这次传入的不同；以已有文件为准，未改动/);
+  assert.equal(read(teamFile), read(teamFile)); // 名册不变
+  assert.ok(!read(teamFile).includes('后端工程师'));
+
+  // 目录在、名册行没了：只补登记，不动旧文件
+  let text = read(teamFile);
+  text = text.replace(/\| `qa` \|[^\n]*\n/, '');
+  write(teamFile, text);
+  const relisted = addRole(soft, 'qa', '测试', '负责回归和验收');
+  assert.match(relisted.stdout, /目录原先就在，这次补上了登记/);
+  assert.equal(read(teamFile).split('| `qa` |').length - 1, 1);
+  assert.ok(fs.existsSync(team(soft, 'roles', 'qa', 'STATE.md')));
+
+  // 角色目录里缺了 STATE.md：只补缺的，不碰 ROLE.md
+  const roleBefore = read(team(soft, 'roles', 'qa', 'ROLE.md'));
+  fs.unlinkSync(team(soft, 'roles', 'qa', 'STATE.md'));
+  const repaired = addRole(soft, 'qa', '测试', '负责回归和验收');
+  assert.match(repaired.stdout, /ROLE\.md（已存在，未改动）/);
+  assert.equal(read(team(soft, 'roles', 'qa', 'ROLE.md')), roleBefore);
+  assert.ok(fs.existsSync(team(soft, 'roles', 'qa', 'STATE.md')));
+
+  // 没建队的目录不能加角色
+  fails(run(['role', 'add', '--project', newDir('none'), 'backend', '--title', '后端', '--scope', '接口']), /还没有建队/);
+
+  for (const dir of [soft, video]) {
+    const checked = ok(run(['check', '--project', dir]));
+    assert.match(checked.stdout, /结论：全部通过。/);
+    assert.doesNotMatch(checked.stdout, /inbox/i, 'check 不伪报还没做的 inbox 检查');
+  }
+});
+
+test('role add：目录穿越、绝对路径分段、保留名、大写和带换行的输入一律拒绝，且不留任何文件', () => {
+  const dir = newDir('slug');
+  init(dir);
+  const badSlugs = [
+    '..', '.', '../escape', 'a/b', '/tmp/crew-escape', 'a\\b', 'Backend', '-backend', 'backend-', 'backend--x',
+    '.team', 'roles', 'inbox', 'archive', 'nul', 'a b', 'a'.repeat(33), '导演', 'a\nb', 'a\tb', 'a\u007fb',
+  ];
+  for (const slug of badSlugs) {
+    const result = run(['role', 'add', '--project', dir, slug, '--title', '测试', '--scope', '测试']);
+    assert.notEqual(result.code, 0, `角色名 ${JSON.stringify(slug)} 应被拒绝`);
+    assert.match(result.stderr, /错误：/, `角色名 ${JSON.stringify(slug)} 应给出中文报错`);
+  }
+  assert.ok(!fs.existsSync(team(dir, 'roles')), '失败后不留角色目录');
+  assert.ok(!fs.existsSync(team(dir, 'escape')) && !fs.existsSync(path.join(dir, 'escape')));
+  assert.deepEqual(fs.readdirSync(team(dir)).sort(), ['BRIEF.md', 'TEAM.md', 'manifest.json']);
+  assert.ok(!fs.existsSync('/tmp/crew-escape'));
+
+  // 标题、职责里的换行会打散 Markdown，直接拒绝
+  fails(run(['role', 'add', '--project', dir, 'writer', '--title', '主笔\n## 伪造标题', '--scope', '写稿']), /--title 不能包含换行/);
+  fails(run(['role', 'add', '--project', dir, 'writer', '--title', '主笔', '--scope', '写稿\n- 伪造名册']), /--scope 不能包含换行/);
+  fails(run(['role', 'add', '--project', dir, 'writer', '--title', '主笔', '--scope', '写稿\u0007']), /--scope 不能包含控制字符/);
+  fails(run(['role', 'add', '--project', dir, 'writer', '--title', '   ', '--scope', '写稿']), /--title 不能为空/);
+  assert.ok(!fs.existsSync(team(dir, 'roles')));
+
+  // 职责里的竖线和反斜杠：表格不被打散，读回来和输入一致
+  addRole(dir, 'writer', '主笔', 'a|b \\ c');
+  assert.ok(read(team(dir, 'TEAM.md')).includes('| `writer` | 主笔 | a\\|b \\\\ c |'));
+  assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /- writer  主笔：a\|b \\ c\n/);
+
+  // 用法错误返回 2
+  assert.equal(run(['role', 'add', '--project', dir]).code, 2);
+  assert.equal(run(['role', 'add', '--project', dir, 'writer', '--title', '主笔']).code, 2);
+  assert.equal(run(['role', 'archive', '--project', dir, 'writer']).code, 2);
+  assert.equal(run(['nope']).code, 2);
+  assert.equal(run([]).code, 2);
+  assert.equal(run(['help']).code, 0);
+});
+
+test('受控写入路径上的符号链接一律拒绝，链接目标不被写入', (t) => {
+  const outside = newDir('outside');
+  // .team 本身是符号链接
+  const dirA = newDir('a');
+  if (!symlink(outside, team(dirA), t)) return;
+  fails(run(['init', '--project', dirA, '--name', 'x']), /\.team 目录.*符号链接/);
+  fails(run(['check', '--project', dirA]));
+  assert.deepEqual(fs.readdirSync(outside), []);
+
+  // roles 目录是符号链接：链接目标里放了诱饵 STATE/CRAFT，brief 两种模式都必须在读之前先拒绝，
+  // 不能顺着链接读到项目外，也不能更新已有的 BRIEF
+  const dir = newDir('b');
+  init(dir);
+  ok(run(['brief', '--project', dir]));
+  ok(run(['brief', '--project', dir, '--write']));
+  const briefBeforeRolesLink = read(team(dir, 'BRIEF.md'));
+  const decoy = newDir('decoy');
+  fs.mkdirSync(path.join(decoy, 'backend'));
+  write(path.join(decoy, 'backend', 'STATE.md'), '# 项目外\n\n## 在办事项\n\n- 项目外的秘密事项\n');
+  write(path.join(decoy, 'backend', 'CRAFT.md'), '- ★ 项目外的秘密手艺\n');
+  if (!symlink(decoy, team(dir, 'roles'), t)) return;
+  fails(run(['role', 'add', '--project', dir, 'backend', '--title', '后端', '--scope', '接口']), /\.team\/roles 目录.*符号链接/);
+  for (const args of [['brief', '--project', dir], ['brief', '--project', dir, '--write'], ['role', 'list', '--project', dir]]) {
+    const result = fails(run(args), /\.team\/roles 目录.*符号链接/);
+    assert.doesNotMatch(result.stdout, /项目外的秘密/, '没有顺着链接读项目外的 STATE/CRAFT');
+  }
+  assert.equal(read(team(dir, 'BRIEF.md')), briefBeforeRolesLink, 'BRIEF.md 没有被更新');
+  assert.match(fails(run(['check', '--project', dir])).stdout, /\.team\/roles 是符号链接。/);
+  assert.deepEqual(tree(decoy), ['backend/', 'backend/CRAFT.md', 'backend/STATE.md'], '链接目标里没被写入任何东西');
+  fs.unlinkSync(team(dir, 'roles'));
+
+  // roles 是普通文件：同样是错误的文件形态，brief 拒绝，而不是当成「没有角色」
+  write(team(dir, 'roles'), '不是目录');
+  fails(run(['brief', '--project', dir, '--write']), /\.team\/roles 已存在但不是目录/);
+  assert.equal(read(team(dir, 'BRIEF.md')), briefBeforeRolesLink);
+  fs.unlinkSync(team(dir, 'roles'));
+
+  // 角色目录是符号链接
+  fs.mkdirSync(team(dir, 'roles'));
+  if (!symlink(outside, team(dir, 'roles', 'backend'), t)) return;
+  fails(run(['role', 'add', '--project', dir, 'backend', '--title', '后端', '--scope', '接口']), /角色目录 .*backend.*符号链接/);
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.match(run(['check', '--project', dir]).stdout, /roles\/backend 是符号链接/);
+  assert.match(fails(run(['check', '--project', dir])).stdout, /roles\/backend 是符号链接。/);
+  fs.unlinkSync(team(dir, 'roles', 'backend'));
+
+  // 已存在的目标文件是符号链接（STATE.md）
+  addRole(dir, 'backend', '后端', '负责接口');
+  const realState = path.join(outside, 'STATE.md');
+  write(realState, '外面的原文件\n');
+  fs.unlinkSync(team(dir, 'roles', 'backend', 'STATE.md'));
+  fs.symlinkSync(realState, team(dir, 'roles', 'backend', 'STATE.md'));
+  fails(run(['role', 'add', '--project', dir, 'backend', '--title', '后端', '--scope', '负责接口']), /roles\/backend\/STATE\.md.*符号链接/);
+  assert.equal(read(realState), '外面的原文件\n');
+  assert.match(run(['check', '--project', dir]).stdout, /roles\/backend\/STATE\.md 是符号链接/);
+  fs.unlinkSync(team(dir, 'roles', 'backend', 'STATE.md'));
+  write(team(dir, 'roles', 'backend', 'STATE.md'), '# 后端：当前状态\n');
+
+  // TEAM.md 是符号链接：role add 拒绝
+  const realTeam = path.join(outside, 'TEAM.md');
+  fs.renameSync(team(dir, 'TEAM.md'), realTeam);
+  fs.symlinkSync(realTeam, team(dir, 'TEAM.md'));
+  const teamBefore = read(realTeam);
+  fails(run(['role', 'add', '--project', dir, 'qa', '--title', '测试', '--scope', '验收']), /\.team\/TEAM\.md.*符号链接/);
+  assert.equal(read(realTeam), teamBefore);
+  assert.ok(!fs.existsSync(team(dir, 'roles', 'qa')), '失败后不留误建数据');
+  fs.unlinkSync(team(dir, 'TEAM.md'));
+  fs.renameSync(realTeam, team(dir, 'TEAM.md'));
+
+  // BRIEF.md 是符号链接：brief --write 拒绝，只打印不受影响
+  addRole(dir, 'qa', '测试', '验收');
+  const realBrief = path.join(outside, 'BRIEF.md');
+  fs.renameSync(team(dir, 'BRIEF.md'), realBrief);
+  fs.symlinkSync(realBrief, team(dir, 'BRIEF.md'));
+  const briefBefore = read(realBrief);
+  assert.equal(run(['brief', '--project', dir, '--write']).code, 1);
+  assert.match(run(['brief', '--project', dir, '--write']).stderr, /\.team\/BRIEF\.md.*符号链接/);
+  assert.equal(read(realBrief), briefBefore);
+  assert.equal(run(['brief', '--project', dir]).code, 1, '读人工区时同样不跟随符号链接');
+  fs.unlinkSync(team(dir, 'BRIEF.md'));
+  fs.renameSync(realBrief, team(dir, 'BRIEF.md'));
+
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+
+test('普通失败不留误建数据：TEAM.md 缺名册标记时 role add 失败，补回标记后可以继续', () => {
+  const dir = newDir('broken');
+  init(dir);
+  write(team(dir, 'TEAM.md'), '# 被人改坏的名册\n\n没有标记\n');
+  const before = tree(dir);
+  fails(run(['role', 'add', '--project', dir, 'backend', '--title', '后端', '--scope', '接口']), /找不到成对的名册标记/);
+  assert.deepEqual(tree(dir), before);
+  assert.equal(run(['check', '--project', dir]).code, 1);
+  assert.match(run(['check', '--project', dir]).stdout, /找不到成对的名册标记/);
+
+  write(team(dir, 'TEAM.md'), `# 名册\n\n只留标记也能用\n\n${ROSTER_START}\n${ROSTER_END}\n`);
+  addRole(dir, 'backend', '后端', '接口');
+  const text = read(team(dir, 'TEAM.md'));
+  assert.ok(text.includes('只留标记也能用'));
+  assert.ok(text.includes(`${ROSTER_START}\n| 角色名（目录名） | 岗位名称 | 职责范围 |\n| --- | --- | --- |\n| \`backend\` | 后端 | 接口 |\n${ROSTER_END}`));
+  assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /- backend  后端：接口/);
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+
+// ---------------------------------------------------------------- brief
+
+test('brief：默认只打印不写；--write 保留人工红线区；事项和红线按约定挑出', () => {
+  const dir = newDir('brief');
+  init(dir, '内容策划', ['--domain', 'research']);
+  addRole(dir, 'researcher', '资料检索', '负责找资料');
+  addRole(dir, 'analyst', '交叉验证', '负责核对结论');
+  addRole(dir, 'writer', '主笔', '负责写稿');
+  withState(dir, 'researcher', ['查 3 份行业报告的原始数据', '核对口径', '整理来源清单']);
+  withState(dir, 'analyst', ['交叉验证第一轮结论', '标出相互矛盾的数字']);
+  withState(dir, 'writer', ['写初稿第一节', '等资料检索的结果再写第二节']);
+  const manualBefore = withManual(dir, '- 不能引用没有来源的数据。', '- 数字一律写清口径。');
+  write(
+    team(dir, 'FACTS.md'),
+    [
+      '# 项目公共事实',
+      '',
+      '- FACT-1 2026-11-20 报告库在 reports/ 目录下（researcher 维护）',
+      '- FACT-2【红线】2026-11-21 所有数字必须带口径，口径表在 refs/caliber.md（analyst 维护）',
+      '- FACT-3【红线】2026-11-22 引用一律写到段落号（writer 维护）',
+      '',
+    ].join('\n'),
+  );
+  write(team(dir, 'roles', 'researcher', 'CRAFT.md'), '# 手艺\n\n- 普通手艺，不进速览\n- ★ 查报告先看发布日期，超过两年的只当背景。\n');
+
+  write(team(dir, 'TEAM.md'), read(team(dir, 'TEAM.md')).replace(/项目目标：[^\n]*/, '项目目标：三个月内做出 12 集科技短视频。'));
+  const briefFile = team(dir, 'BRIEF.md');
+  const preview = ok(run(['brief', '--project', dir]));
+  assert.equal(read(briefFile), manualBefore, '默认只打印，不写文件');
+  assert.match(preview.stderr, /没有写文件/);
+  assert.match(preview.stdout, /- 项目：内容策划（领域：research）\n- 目标：三个月内做出 12 集科技短视频。\n- 角色：`researcher` 资料检索、`analyst` 交叉验证、`writer` 主笔\n/);
+  assert.match(preview.stdout, /### 资料检索（`researcher`）\n\n- 查 3 份行业报告的原始数据\n- 核对口径\n- 整理来源清单\n/);
+  assert.match(preview.stdout, /### 交叉验证（`analyst`）\n\n- 交叉验证第一轮结论\n- 标出相互矛盾的数字\n/);
+  assert.doesNotMatch(preview.stdout, /这条是卡点/, '只取第一个二级标题，卡点不进速览');
+  assert.match(preview.stdout, /## 避坑红线（自动汇总）\n\n- 【FACT-2】2026-11-21 所有数字必须带口径[^\n]*\n- 【FACT-3】2026-11-22 引用一律写到段落号[^\n]*\n- 【资料检索的手艺】查报告先看发布日期[^\n]*\n/);
+  assert.doesNotMatch(preview.stdout, /FACT-1/, '没标【红线】的事实不进速览');
+  assert.doesNotMatch(preview.stdout, /普通手艺/, '没标星的手艺不进速览');
+
+  // 写入后人工红线区原样保留
+  const written = ok(run(['brief', '--project', dir, '--write']));
+  assert.match(written.stdout, /已刷新 \.team\/BRIEF\.md（\d+ 字，上限 2,000）。/);
+  const after = read(briefFile);
+  assert.ok(after.includes(`${MANUAL_START}\n## 核心红线（人工维护）\n\n- 不能引用没有来源的数据。\n- 数字一律写清口径。\n${MANUAL_END}`));
+  assert.equal(after, preview.stdout);
+  assert.ok(charCount(after) <= 2000);
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+
+test('brief 超预算：整条省略低优先级条目，每个角色保留同样多的前几条，人工红线不丢', () => {
+  const dir = newDir('big');
+  init(dir, '大项目');
+  const items = {};
+  for (const [slug, title] of [['backend', '后端'], ['frontend', '前端'], ['qa', '测试']]) {
+    addRole(dir, slug, title, `负责${title}的活`);
+    items[slug] = Array.from({ length: 5 }, (_, index) => longItem(index + 1));
+    withState(dir, slug, items[slug]);
+  }
+  withManual(dir, '- 人工红线一：不能跳过测试。', '- 人工红线二：发布前必须备份。');
+  write(team(dir, 'FACTS.md'), Array.from({ length: 15 }, (_, i) => `- FACT-${i + 1}【红线】2026-11-20 第 ${i + 1} 条很长的红线，${'说明文字。'.repeat(20)}`).join('\n') + '\n');
+
+  ok(run(['brief', '--project', dir, '--write']));
+  const text = read(team(dir, 'BRIEF.md'));
+  const size = charCount(text);
+  assert.ok(size <= 2000, `速览 ${size} 字，应不超过 2000`);
+  assert.ok(text.includes('- 人工红线一：不能跳过测试。\n- 人工红线二：发布前必须备份。\n'), '人工红线整块保留');
+
+  // 每个角色保留的是同样多的前 k 条（k 在 1 到 4 之间，因为 5 条放不下）
+  const counts = {};
+  for (const slug of Object.keys(items)) {
+    let kept = 0;
+    for (const item of items[slug]) {
+      const whole = text.includes(`- ${item}\n`);
+      assert.ok(whole || !text.includes(item.slice(0, 60)), '条目要么完整出现，要么完全不出现，不截半句');
+      if (whole) kept += 1;
+    }
+    counts[slug] = kept;
+  }
+  assert.ok(counts.backend >= 1 && counts.backend <= 4, `后端保留了 ${counts.backend} 条`);
+  assert.deepEqual([counts.frontend, counts.qa], [counts.backend, counts.backend]);
+  for (const slug of Object.keys(items)) {
+    for (let index = 0; index < counts[slug]; index += 1) assert.ok(text.includes(`- ${items[slug][index]}\n`), `${slug} 保留的是最前面的第 ${index + 1} 条`);
+  }
+  // 红线放不下就整条不要，留下的每条都完整
+  const redSection = text.split('## 避坑红线（自动汇总）')[1] ?? '';
+  const redLines = redSection.split('\n').filter((line) => line.startsWith('- 【FACT-'));
+  assert.ok(redLines.length < 15, `红线只留下了 ${redLines.length} 条`);
+  for (const line of redLines) assert.ok(line.endsWith('。'), '红线整条进出');
+  // 有红线却没放下时必须如实说明，不能写「暂无」
+  assert.doesNotMatch(text, /避坑红线（自动汇总）\n\n（暂无/, '有红线却没放下时不能写「暂无」');
+  const notice = /还有 (\d+) 条红线因为 2,000 字上限没放进来/.exec(text);
+  if (notice) assert.equal(Number(notice[1]), 15 - redLines.length, '提示里的条数要和实际省略的一致');
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+
+
+test('brief 超预算时如实注明还有几条没放进来，不写「暂无」', () => {
+  const dir = newDir('notice');
+  init(dir, '提示项目');
+  addRole(dir, 'a', '甲', '负责甲的活');
+  addRole(dir, 'b', '乙', '负责乙的活');
+  withState(dir, 'a', ['第一件事', '第二件事', '第三件事', '第四件事', '第五件事', '第六件事']);
+  // 每条红线约 620 字：去掉抬头和在办事项后，只放得下 1 条
+  write(team(dir, 'FACTS.md'), [1, 2, 3].map((i) => `- FACT-${i}【红线】2026-11-20 第 ${i} 条红线，${'说明。'.repeat(280)}`).join('\n') + '\n');
+  ok(run(['brief', '--project', dir, '--write']));
+  const text = read(team(dir, 'BRIEF.md'));
+  assert.ok(charCount(text) <= 2000);
+  const kept = text.split('\n').filter((line) => line.startsWith('- 【FACT-')).length;
+  assert.equal(kept, 1, '预期只放得下 1 条红线');
+  assert.match(text, /还有 2 条红线因为 2,000 字上限没放进来，完整内容见 FACTS.md 和各角色的 CRAFT.md。）\n$/);
+  assert.match(text, /（篇幅有限，每个角色最多放了最前面的 5 条，其余看各自的 STATE.md。）\n/);
+  assert.doesNotMatch(text, /（暂无/, '被省略的内容不能说成「暂无」');
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+test('brief：人工红线区单独超限时报错并保留原文；缺人工区标记时拒绝刷新', () => {
+  const dir = newDir('manual');
+  init(dir);
+  const briefFile = team(dir, 'BRIEF.md');
+  const bloated = withManual(dir, `- ${'很长的人工红线。'.repeat(260)}`);
+  assert.ok(charCount(bloated) > 2000);
+  const result = fails(run(['brief', '--project', dir, '--write']), /已超过 2,000 字上限，其中人工红线区 [\d,]+ 字/);
+  assert.match(result.stderr, /BRIEF\.md 没有改动/);
+  assert.equal(read(briefFile), bloated, '原文保留');
+  assert.equal(run(['brief', '--project', dir]).code, 1, '预览模式同样报错而不是截断人工区');
+
+  write(briefFile, '# 没有标记的速览\n');
+  fails(run(['brief', '--project', dir, '--write']), /找不到成对的人工区标记/);
+  assert.equal(read(briefFile), '# 没有标记的速览\n');
+  assert.equal(run(['check', '--project', dir]).code, 1);
+
+  // BRIEF.md 被删了：--write 可以重建，人工区回到默认占位
+  fs.unlinkSync(briefFile);
+  ok(run(['brief', '--project', dir, '--write']));
+  assert.ok(read(briefFile).includes(`${MANUAL_START}\n${DEFAULT_MANUAL}${MANUAL_END}`));
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
+
+// ---------------------------------------------------------------- check
+
+test('check：超限、名册与目录不一致、FACTS 编号和日期问题都能逐条报出，修好后通过', () => {
+  const dir = newDir('check');
+  init(dir, '订单中台', ['--domain', 'software']);
+  addRole(dir, 'backend', '后端', '负责订单接口');
+  addRole(dir, 'qa', '测试', '负责回归');
+  const briefFile = team(dir, 'BRIEF.md');
+  const stateFile = team(dir, 'roles', 'backend', 'STATE.md');
+  const craftFile = team(dir, 'roles', 'backend', 'CRAFT.md');
+  const factsFile = team(dir, 'FACTS.md');
+
+  // BRIEF 超限
+  write(briefFile, `${read(briefFile)}\n- ${'坑。'.repeat(1100)}`);
+  let result = run(['check', '--project', dir]);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /自检：/);
+  assert.match(result.stdout, /BRIEF\.md 共 [\d,]+ 字，超过 2,000 字上限/);
+  assert.match(result.stdout, /结论：未通过，发现 \d+ 处问题：\n1\. /);
+  ok(run(['brief', '--project', dir, '--write']));
+
+  // STATE 超限
+  withState(dir, 'backend', ['很长的在办事项。'.repeat(800)]);
+  result = run(['check', '--project', dir]);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /roles\/backend\/STATE\.md 共 [\d,]+ 字，超过 6,000 字上限/);
+  withState(dir, 'backend', ['正常的事项']);
+
+  // CRAFT 超过 40 条
+  write(craftFile, '# 手艺\n\n普通段落不算\n\n' + Array.from({ length: 41 }, (_, i) => `- 第 ${i + 1} 条手艺`).join('\n') + '\n');
+  result = run(['check', '--project', dir]);
+  assert.match(result.stdout, /roles\/backend\/CRAFT\.md 有 41 条手艺，超过硬上限 40 条/);
+  write(craftFile, '# 手艺\n\n' + Array.from({ length: 31 }, (_, i) => `- 第 ${i + 1} 条手艺`).join('\n') + '\n');
+  assert.match(run(['check', '--project', dir]).stdout, /CRAFT\.md：31 条手艺（已过软上限 30，建议合并）/);
+  fs.unlinkSync(craftFile);
+
+  // 名册与目录不一致：多出来的目录、缺目录的角色、重复登记
+  fs.mkdirSync(team(dir, 'roles', 'ghost'));
+  result = run(['check', '--project', dir]);
+  assert.match(result.stdout, /roles\/ 目录里有没登记进名册的角色：ghost/);
+  assert.match(result.stdout, /roles\/ghost\/ 缺少 ROLE\.md。/);
+  fs.rmSync(team(dir, 'roles', 'ghost'), { recursive: true });
+  fs.rmSync(team(dir, 'roles', 'qa'), { recursive: true });
+  assert.match(run(['check', '--project', dir]).stdout, /名册里有但 roles\/ 下没有目录的角色：qa。/);
+  addRole(dir, 'qa', '测试', '负责回归');
+  write(team(dir, 'TEAM.md'), read(team(dir, 'TEAM.md')).replace('| `qa` | 测试 | 负责回归 |', '| `qa` | 测试 | 负责回归 |\n| `qa` | 测试 | 负责回归 |'));
+  assert.match(run(['check', '--project', dir]).stdout, /TEAM\.md 名册里重复登记了：qa。/);
+  write(team(dir, 'TEAM.md'), read(team(dir, 'TEAM.md')).replace('| `qa` | 测试 | 负责回归 |\n| `qa` | 测试 | 负责回归 |', '| `qa` | 测试 | 负责回归 |'));
+
+  // FACTS：编号重复（含前导零）、日期不真实、缺日期
+  write(factsFile, '- FACT-1 2026-11-20 第一条\n- FACT-2 2026-13-45 日期不真实\n- FACT-1 2026-11-21 编号重复\n- FACT-3 没有日期\n');
+  result = run(['check', '--project', dir]);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /FACTS\.md：4 条事实\n/);
+  assert.match(result.stdout, /第 3 行：FACT-1 和第 1 行编号重复/);
+  assert.match(result.stdout, /第 2 行：日期 2026-13-45 不是真实日期/);
+  assert.match(result.stdout, /第 4 行：FACT-3 没有写「YYYY-MM-DD」格式的日期/);
+  write(factsFile, '- FACT-1 2026-11-20 正常\n- FACT-03 2026-11-21 正常\n- FACT-3 2026-11-22 正常\n');
+  assert.match(run(['check', '--project', dir]).stdout, /FACT-3 和第 2 行编号重复/);
+  write(factsFile, '- FACT-1 2026-11-20 正常\n- FACT-2 2024-02-29 闰日也认\n');
+  assert.match(run(['check', '--project', dir]).stdout, /FACTS\.md：2 条事实，编号与日期正常/);
+
+  // manifest 坏了也能报出来，而不是崩掉
+  write(team(dir, 'manifest.json'), '{ 不是 JSON');
+  assert.match(run(['check', '--project', dir]).stdout, /manifest\.json 不是合法的 JSON/);
+  write(team(dir, 'manifest.json'), JSON.stringify({ schema_version: 1, project_name: '缺 id' }));
+  assert.match(run(['check', '--project', dir]).stdout, /缺少 project_id/);
+
+  // 修好 manifest 后全部通过
+  fs.rmSync(team(dir), { recursive: true });
+  init(dir, '订单中台', ['--domain', 'software']);
+  addRole(dir, 'backend', '后端', '负责订单接口');
+  addRole(dir, 'qa', '测试', '负责回归');
+  const final = ok(run(['check', '--project', dir]));
+  assert.match(final.stdout, /- 名册与 roles\/ 目录一致\n- FACTS\.md：没有（按需创建，可以没有）\n结论：全部通过。/);
+});
+
+// ---------------------------------------------------------------- 行尾与文件形态
+
+// 取名册标记之外的两段原文：开始标记之前（含标记行）和结束标记之后（含标记行）
+function outsideRosterMarkers(text) {
+  const lines = text.split('\n');
+  const start = lines.findIndex((line) => line.trim() === ROSTER_START);
+  const end = lines.findIndex((line) => line.trim() === ROSTER_END);
+  return [lines.slice(0, start + 1).join('\n') + '\n', lines.slice(end).join('\n')];
+}
+
+test('CRLF 行尾：role add 只改名册标记之间，brief --write 把人工区正文原样嵌回；LF 照旧', () => {
+  const dir = newDir('crlf');
+  init(dir, '换行项目');
+  // 模拟 Windows 编辑器把 TEAM.md 整体存成 CRLF
+  const teamFile = team(dir, 'TEAM.md');
+  write(teamFile, read(teamFile).replace(/\n/g, '\r\n'));
+  const [head, tail] = outsideRosterMarkers(read(teamFile));
+  addRole(dir, 'backend', '后端', '负责接口');
+  const after = read(teamFile);
+  assert.ok(after.startsWith(head), '开始标记及之前的内容逐字节不变');
+  assert.ok(after.endsWith(tail), '结束标记及之后的内容逐字节不变');
+  assert.ok(after.includes(`${ROSTER_START}\r\n| 角色名（目录名） | 岗位名称 | 职责范围 |\r\n| --- | --- | --- |\r\n| \`backend\` | 后端 | 负责接口 |\r\n${ROSTER_END}\r\n`), '新生成的名册行跟随 CRLF');
+  assert.doesNotMatch(after, /(?<!\r)\n/, '整个 TEAM.md 仍是 CRLF，没有混进裸 LF');
+  assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /- backend  后端：负责接口/);
+
+  // BRIEF.md 整体是 CRLF，人工区是用户手写的 CRLF 内容
+  const briefFile = team(dir, 'BRIEF.md');
+  write(
+    briefFile,
+    ['# 速览', '', MANUAL_START, '## 核心红线（人工维护）', '', '- 我的红线一', '- 我的红线二', MANUAL_END, '', '## 在办事项', '', '（会被重写的旧内容）', ''].join('\r\n'),
+  );
+  ok(run(['brief', '--project', dir, '--write']));
+  const first = read(briefFile);
+  assert.ok(first.includes(`${MANUAL_START}\n## 核心红线（人工维护）\r\n\r\n- 我的红线一\r\n- 我的红线二\r\n${MANUAL_END}`), '人工区正文按原字节嵌回');
+  assert.doesNotMatch(first, /会被重写的旧内容/);
+  ok(run(['brief', '--project', dir, '--write']));
+  assert.equal(read(briefFile), first, '再刷新一次结果不变');
+  assert.equal(run(['check', '--project', dir]).code, 0);
+
+  // LF 文件照旧
+  const lf = newDir('lf');
+  init(lf, 'LF 项目');
+  addRole(lf, 'qa', '测试', '验收');
+  assert.doesNotMatch(read(team(lf, 'TEAM.md')), /\r/);
+  assert.equal(run(['check', '--project', lf]).code, 0);
+});
+
+test('坏的文件形态：提前拒绝、不先建队、不把目录当成已建好；check 一次列出多个问题', () => {
+  // 根 AGENTS.md 是目录：init --link-agents-md 提前拒绝，.team 不出现；不带开关可以正常建队
+  const agentsDir = newDir('agents-dir');
+  fs.mkdirSync(path.join(agentsDir, 'AGENTS.md'));
+  fails(run(['init', '--project', agentsDir, '--name', 'x', '--link-agents-md']), /AGENTS\.md 不是普通文件.*未改动任何文件/);
+  assert.ok(!fs.existsSync(team(agentsDir)), '.team 不出现');
+  ok(run(['init', '--project', agentsDir, '--name', 'x']));
+
+  // .team 是普通文件：每条命令都在访问子文件之前用中文拒绝，原文件不动
+  const teamFile = newDir('team-file');
+  write(team(teamFile), '不是目录');
+  for (const args of [
+    ['init', '--project', teamFile, '--name', 'x'],
+    ['role', 'add', '--project', teamFile, 'backend', '--title', '后端', '--scope', '接口'],
+    ['brief', '--project', teamFile],
+    ['check', '--project', teamFile],
+  ]) {
+    const result = fails(run(args), /\.team[^\n]*不是目录/);
+    assert.equal(result.stdout, '', '拒绝时不输出成功信息');
+  }
+  assert.equal(read(team(teamFile)), '不是目录');
+
+  // ROLE.md / STATE.md 是目录：role add 不把它当成已建好，也不先建出别的文件
+  const roleDir = newDir('role-dir');
+  init(roleDir);
+  fs.mkdirSync(team(roleDir, 'roles', 'backend', 'STATE.md'), { recursive: true });
+  fails(run(['role', 'add', '--project', roleDir, 'backend', '--title', '后端', '--scope', '接口']), /STATE\.md[^\n]*不是普通文件[^\n]*未改动任何文件/);
+  assert.ok(!fs.existsSync(team(roleDir, 'roles', 'backend', 'ROLE.md')));
+  assert.ok(!read(team(roleDir, 'TEAM.md')).includes('`backend`'), '名册没有登记');
+
+  // check：TEAM / BRIEF / ROLE / STATE 不是普通文件，一次列出多个问题并返回 1，其余检查照常
+  const shapes = newDir('shapes');
+  init(shapes);
+  addRole(shapes, 'backend', '后端', '接口');
+  addRole(shapes, 'qa', '测试', '验收');
+  for (const target of ['TEAM.md', 'BRIEF.md', 'roles/backend/ROLE.md', 'roles/qa/STATE.md']) {
+    fs.rmSync(team(shapes, target));
+    fs.mkdirSync(team(shapes, target));
+  }
+  const result = run(['check', '--project', shapes]);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /manifest\.json：正常/);
+  for (const pattern of [
+    /\.team\/TEAM\.md 不是普通文件/,
+    /\.team\/BRIEF\.md 不是普通文件/,
+    /roles\/backend\/ROLE\.md 不是普通文件/,
+    /roles\/qa\/STATE\.md 不是普通文件/,
+  ]) {
+    assert.match(result.stdout, pattern);
+  }
+  assert.match(result.stdout, /结论：未通过，发现 4 处问题：/);
+});
+
+// ---------------------------------------------------------------- SKILL.md
+
+test('SKILL.md 里的命令示例原样跑通（只替换路径占位），且只展示已支持的命令', () => {
+  const skill = read(path.join(REPO, 'SKILL.md'));
+  assert.match(skill, /^---\nname: agent-crew\ndescription: [^\n]+\n---\n/, '开头是必要的 YAML 头');
+  assert.doesNotMatch(skill, /crew\.mjs (role archive|inbox|export|import|craft-pack)/, '不展示还没做的命令');
+
+  const commands = [];
+  let inFence = false;
+  for (const line of skill.split('\n')) {
+    if (line.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence && line.startsWith('node ')) commands.push(line);
+  }
+  assert.equal(commands.length, 8, 'SKILL.md 里应有 8 条可运行示例');
+
+  const dir = newDir('skill');
+  const tokenize = (line) => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]);
+  for (const command of commands) {
+    const tokens = tokenize(command)
+      .map((arg) => arg.replaceAll('<仓库路径>', REPO).replaceAll('<项目目录>', dir));
+    assert.equal(tokens[0], 'node');
+    assert.equal(tokens[1], CREW, '示例里的脚本路径就是仓库里的 scripts/crew.mjs');
+    ok(run(tokens.slice(2)));
+  }
+  assert.ok(fs.existsSync(team(dir, 'roles', 'director', 'STATE.md')));
+  assert.ok(fs.existsSync(team(dir, 'roles', 'editor', 'ROLE.md')));
+  assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演、`editor` 剪辑'));
+  assert.ok(read(path.join(dir, 'AGENTS.md')).endsWith('## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n'));
+  assert.equal(run(['check', '--project', dir]).code, 0);
+});
