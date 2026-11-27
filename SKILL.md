@@ -1,6 +1,6 @@
 ---
 name: agent-crew
-description: 给一个项目按需拉一支专家小分队。用零依赖的 crew 脚本在项目里建队（.team/）、添加、列出和归档角色、生成不超过 2,000 字的项目速览 BRIEF.md、给另一个角色提交接单并推进到结案归档、做离线自检，还能把整个项目的团队记忆打包成 .tar.gz 导入另一台机器、把一个角色的手艺打包带到下一个同类项目。当用户说“启用 agent-crew”“给这个项目建队”“加一个角色”“归档这个角色”“刷新项目速览”“给剪辑提一张交接单”“这张交接单做完了”“跑一下团队自检”“打包这个项目的团队记忆”“导入项目包”“导出手艺包”“把这个手艺包导入”时使用；任何能读写文件、执行命令的 Agent 都能用，只需要 Node 24。
+description: 给一个项目按需拉一支专家小分队。用零依赖的 crew 脚本在项目里建队（.team/）、添加、列出和归档角色、生成不超过 2,000 字的项目速览 BRIEF.md、给另一个角色提交接单并推进到结案归档、做离线自检，还能把整个项目的团队记忆打包成 .tar.gz 导入另一台机器、把一个角色的手艺打包带到下一个同类项目；建队时可以顺手让 Git 忽略 memloom 的本地记忆库。当用户说“启用 agent-crew”“给这个项目建队”“加一个角色”“归档这个角色”“刷新项目速览”“给剪辑提一张交接单”“这张交接单做完了”“跑一下团队自检”“打包这个项目的团队记忆”“导入项目包”“导出手艺包”“把这个手艺包导入”时使用；任何能读写文件、执行命令的 Agent 都能用，只需要 Node 24。
 ---
 
 # agent-crew：项目级专家团队编排
@@ -22,6 +22,7 @@ node <仓库路径>/scripts/crew.mjs brief --project <项目目录>
 node <仓库路径>/scripts/crew.mjs brief --project <项目目录> --write
 node <仓库路径>/scripts/crew.mjs check --project <项目目录>
 node <仓库路径>/scripts/crew.mjs init --project <项目目录> --name "科技短视频系列" --domain short-video --link-agents-md
+node <仓库路径>/scripts/crew.mjs init --project <项目目录> --name "科技短视频系列" --domain short-video --with-memloom
 node <仓库路径>/scripts/crew.mjs inbox file --project <项目目录> --to editor --from director --slug "ep3-rough-cut" --title "第 3 集粗剪" --body "分镜已定稿，请按 refs/storyboard-ep3.md 出一版粗剪，周五前给我看。"
 node <仓库路径>/scripts/crew.mjs inbox status --project <项目目录> --role editor 001 --state in-progress --note "素材已导入时间线"
 node <仓库路径>/scripts/crew.mjs inbox status --project <项目目录> --role editor 001 --state resolved --note "粗剪 v1 已出，放在 refs/cut-ep3-v1.md"
@@ -36,10 +37,11 @@ node <仓库路径>/scripts/crew.mjs craft-pack export --project <项目目录> 
 node <仓库路径>/scripts/crew.mjs craft-pack import --project <新项目目录> --role director <手艺包>
 ```
 
-第 8 行演示的是：建队之后随时可以补开 `--link-agents-md`（重复 `init` 不会改动已有内容）。第 9–15 行演示的是一次完整的交接：导演给剪辑提单 → 剪辑推进到处理中 → 写清结果后结案 → 整夹归档 → 剪辑这个角色不再需要了就归档 → 刷新速览、自检。最后 5 行演示的是打包与迁移：把项目包导出 → 导入一个空目录并自检 → 导演后来又写了手艺（假设写在 `.team/roles/director/CRAFT.md` 里），单独打包 → 追加到新项目里导演的 `CRAFT.md`。
+第 8–9 行演示的是：建队之后随时可以补开 `--link-agents-md` 和 `--with-memloom`（重复 `init` 不会改动已有内容）。第 10–16 行演示的是一次完整的交接：导演给剪辑提单 → 剪辑推进到处理中 → 写清结果后结案 → 整夹归档 → 剪辑这个角色不再需要了就归档 → 刷新速览、自检。最后 5 行演示的是打包与迁移：把项目包导出 → 导入一个空目录并自检 → 导演后来又写了手艺（假设写在 `.team/roles/director/CRAFT.md` 里），单独打包 → 追加到新项目里导演的 `CRAFT.md`。
 
 - `init` 只生成 `.team/manifest.json`、`TEAM.md`、`BRIEF.md`，不提前建角色、交接单或事实文件。传入的项目名或领域和已建的不一致会报冲突，什么都不改。
 - `--link-agents-md` 是显式开关：在项目根 `AGENTS.md` 末尾追加「## 项目团队速览」和一句引导，只追加一次，不动原有内容。不加就不碰根目录文件。
+- `--with-memloom` 也是显式开关：只在 `.team/.gitignore` 里幂等维护一行 `/.mind.db*`（已有就不动，没有才在末尾追加，原有内容和行尾不动；建队时或之后补开都行），让 memloom 的本地记忆库不进 Git。它不安装、不调用 memloom，也不读写 `.mind.db`；不带这个开关，脚本连这两个文件都不会去碰，没装 memloom 照样能用。
 - `role add` 只建这个角色的 `ROLE.md`、`STATE.md`，并登记进 `TEAM.md` 名册；角色已存在时保留旧文件、不重复登记。角色名会变成目录名，只用小写字母、数字和短横线（如 `backend`、`scriptwriter`）。
 - `brief` 默认只打印；加 `--write` 才刷新 `.team/BRIEF.md`。
 - `check` 全部通过返回 0，有问题返回 1 并逐条列出。
@@ -60,6 +62,7 @@ node <仓库路径>/scripts/crew.mjs craft-pack import --project <新项目目�
 | `.team/roles/<角色名>/ROLE.md`、`STATE.md` | 角色自己 | 建角色时生成一次，之后脚本不再改。`STATE.md` 只留还在推进的事；它第一个二级标题下的列表，最前面 5 条会被摘进速览，所以最重要的事写在最上面 |
 | `.team/BRIEF.md` | `crew brief --write`，人工区例外 | `<!-- crew:manual:start -->` 和 `<!-- crew:manual:end -->` 之间是人工维护的核心红线，刷新时原样保留；其余部分每次重写 |
 | `.team/FACTS.md`（按需，手工建） | 各角色 | 一条事实一行，行首 `FACT-<号>`（可写成列表项），带 `YYYY-MM-DD` 日期；行内写了「【红线】」的会被挑进速览 |
+| `.team/CRAFT.md`（按需，手工建） | 项目里的人 | 项目级手艺，和角色手艺同一套写法：一条手艺一个顶格列表项（`- ` 开头）；以「- ★」开头的会被挑进速览，排在 `FACTS.md` 红线之后、各角色手艺之前，和它们共用 15 条。memloom 以后会把自己凝结出的条目以「- ★」单向写进这里，脚本只认这种行 |
 | `.team/roles/<角色名>/CRAFT.md`（按需，手工建） | 角色自己 | 一条手艺一个顶格列表项（`- ` 开头）；以「★」开头的会被挑进速览 |
 | `.team/roles/<角色名>/inbox/ACTIVE.md`（按需） | `crew inbox`，备注区随手写 | `<!-- crew:inbox:start -->` 和 `<!-- crew:inbox:end -->` 之间是「下一个序号」和未结案表格，脚本只做整行的增删改；标记之外的内容原样保留 |
 | `.team/roles/<角色名>/inbox/NNN-<标识>/ISSUE.md`（按需） | `crew inbox file` / `status`，正文和附件归角色 | 头部一对 `<!-- crew:issue:head:start -->`、`<!-- crew:issue:head:end -->` 之间是编号、标识、状态等六行，脚本只改「状态」那一行、只在「## 处理记录」下追加；正文和同目录的附件原样不动 |
@@ -72,14 +75,14 @@ node <仓库路径>/scripts/crew.mjs craft-pack import --project <新项目目�
 
 ## 速览怎么取舍
 
-顺序是：项目与名册（含 `TEAM.md` 里写的项目目标）→ 人工核心红线 → 各角色在办事项 → 自动挑出的红线（`FACTS.md` 带【红线】的事实在前，标星手艺在后，最多 15 条，有几条取几条）。总量超过 2,000 字时，在办事项从每个角色的第 5 条往回少取，放不下的红线整条不要，并在放得下时注明「还有几条没放进来」；不会压缩句子或截半句。人工红线区加上固定抬头本身超限时直接报错，`BRIEF.md` 保持原样。
+顺序是：项目与名册（含 `TEAM.md` 里写的项目目标）→ 人工核心红线 → 各角色在办事项 → 自动挑出的红线（`FACTS.md` 带【红线】的事实在前，项目 `CRAFT.md` 的标星手艺居中，各角色 `CRAFT.md` 的标星手艺在后，三处共用 15 条，有几条取几条）。总量超过 2,000 字时，在办事项从每个角色的第 5 条往回少取，放不下的红线整条不要，并在放得下时注明「还有几条没放进来」；不会压缩句子或截半句。人工红线区加上固定抬头本身超限时直接报错，`BRIEF.md` 保持原样。
 
 ## 打包、迁移与手艺包
 
-包是标准的 gzip 压缩 tar（`tar -tzf <包>` 能列出条目），第一个条目是清单 `crew-package.json`。导出时排除 `.mind.db*`、其它数据库和缓存目录、`.crew.lock`、`*.tmp` 这类临时文件，以及 `.env`、`*.pem`、`id_rsa*` 这类按名字看就像凭据的文件和含私钥块、固定形状令牌的内容——脚本认不出普通手写文字里的密钥，分享前请自己再看一眼。导入前所有检查（路径不越界、没有链接和重复条目、sha256、内外 project_id 一致）都做完才开始写，中途失败按相反顺序撤回。细节见 [references/PORTABLE.md](references/PORTABLE.md)。
+包是标准的 gzip 压缩 tar（`tar -tzf <包>` 能列出条目），第一个条目是清单 `crew-package.json`。导出时排除 `.mind.db*`、其它数据库和缓存目录、`.crew.lock`、`*.tmp` 这类临时文件，以及 `.env`、`*.pem`、`id_rsa*` 这类按名字看就像凭据的文件和含私钥块、固定形状令牌的内容——脚本认不出普通手写文字里的密钥，分享前请自己再看一眼。导入前所有检查（路径不越界、没有链接和重复条目、sha256、内外 project_id 一致）都做完才开始写，中途失败按相反顺序撤回。`.team/.gitignore` 和 `.team/CRAFT.md` 是普通文字，照常随包走。细节见 [references/PORTABLE.md](references/PORTABLE.md)。
 
 ## 还没有做的
 
-与 memloom 的联动还在计划里，`check` 不检查它。
+和 memloom 还没有真正接通：memloom 把凝结出的手艺写成「- ★」条目投到 `.team/CRAFT.md`、需要时调用 `crew brief --write` 刷新速览，这一侧要等 memloom 的后续阶段（M4），在那之前 `.team/CRAFT.md` 里只能是你手写的。`check` 只检查这个文件存不存在、形态对不对、条数超不超 40，不检查 memloom 装没装，更不读数据库。
 
 开发者的离线回归：`node --test <仓库路径>/tests/crew.test.mjs <仓库路径>/tests/crew-inbox.test.mjs <仓库路径>/tests/crew-portable.test.mjs`（只在临时目录里操作）。两份跨领域示例（软件研发班底、短视频制片班底）在仓库的 `examples/` 下，各自 README 里的命令可以原样运行。

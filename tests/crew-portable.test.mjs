@@ -309,6 +309,39 @@ test('export：缓存数据库、锁、临时文件、疑似凭据不打包，�
   assert.ok(!(leaked.stdout + leaked.stderr).includes(fakeToken), '拒绝时也不打印像密钥的内容');
   assert.equal(fingerprint(team(dst)), before, '被拒绝的包一个字节都没写进去');
 });
+test('项目包带着 init --with-memloom 写的 .team/.gitignore 和 .team/CRAFT.md，但绝不带 .mind.db 和它的 -wal / -shm；还原后忽略规则还在、数据库不在，重复带开关幂等', () => {
+  const src = newDir('opt-in');
+  init(src, '科技短视频系列', ['--domain', 'short-video', '--with-memloom']);
+  addRole(src, 'director', '导演', '负责分镜和画面把控');
+  write(team(src, 'CRAFT.md'), '# 项目手艺\n\n- ★ 片头固定 3 秒。\n');
+  write(team(src, '.mind.db'), 'SQLite format 3\0');
+  write(team(src, '.mind.db-wal'), 'wal');
+  write(team(src, '.mind.db-shm'), 'shm');
+
+  const pkg = path.join(TMP_ROOT, 'opt-in.tar.gz');
+  const exported = ok(run(['export', '--project', src, '--out', pkg]));
+  for (const shown of ['.team/.mind.db（memloom 本地缓存）', '.team/.mind.db-wal（memloom 本地缓存）', '.team/.mind.db-shm（memloom 本地缓存）']) {
+    assert.ok(exported.stdout.includes(shown), `回执列出排除项：${shown}`);
+  }
+  const names = parseArchive(fs.readFileSync(pkg)).entries.map((entry) => entry.path);
+  assert.ok(names.includes('.team/.gitignore') && names.includes('.team/CRAFT.md'), '忽略规则和项目级手艺都是普通文字，随包走');
+  for (const banned of ['.mind.db', '.mind.db-wal', '.mind.db-shm']) {
+    assert.ok(!names.includes(`.team/${banned}`), `${banned} 不在包里`);
+  }
+
+  const dst = newDir('opt-in-dst');
+  ok(run(['import', '--project', dst, pkg]));
+  assert.equal(read(team(dst, '.gitignore')), read(team(src, '.gitignore')), '忽略规则一字不差地还原');
+  assert.ok(read(team(dst, '.gitignore')).endsWith('\n/.mind.db*\n'));
+  for (const banned of ['.mind.db', '.mind.db-wal', '.mind.db-shm']) assert.ok(!fs.existsSync(team(dst, banned)), `${banned} 没有被带进来`);
+  assert.equal(check(dst).code, 0);
+  assert.match(check(dst).stdout, /- CRAFT\.md（项目级）：1 条手艺/);
+  // 还原出来的项目再带开关重复 init：规则已经在，幂等
+  const again = ok(run(['init', '--project', dst, '--name', '科技短视频系列', '--domain', 'short-video', '--with-memloom']));
+  assert.match(again.stdout, /已经有 \/.mind\.db\* 这一行，未改动/);
+  assert.equal(read(team(dst, '.gitignore')), read(team(src, '.gitignore')));
+});
+
 
 // ---------------------------------------------------------------- merge
 

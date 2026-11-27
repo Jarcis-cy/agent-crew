@@ -2,7 +2,8 @@
 // agent-crew 的本地管理脚本：零第三方依赖，只用 Node 24 自带模块。
 // 子命令：init、role add/list/archive、brief、inbox file/status/archive、check，
 // 以及 export、import、craft-pack export/import（便携包，实现在 crew-portable.mjs 和 crew-tar.mjs）。
-// memloom 联动仍是后续计划，这里不实现，也不假装检查。
+// 和 memloom 的联动这里只做兼容口：init --with-memloom 维护 .team/.gitignore 的一行规则，brief / check 认得可选的 .team/CRAFT.md；
+// 脚本不读写 .mind.db，不安装、不调用 memloom，也不假装检查它装没装。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -16,6 +17,11 @@ const CRAFT_HARD_LIMIT = 40; // 手艺条数硬上限
 const CRAFT_SOFT_LIMIT = 30; // 软上限，只提示不报错
 const RED_LINE_LIMIT = 15; // 速览里最多放多少条自动挑出的红线
 const STATE_PICK = 5; // 每个角色最多从 STATE.md 顶部取几条进速览
+
+// memloom 的本地记忆库放在 .team/ 根下（.mind.db 和它的 -wal / -shm 文件）；--with-memloom 只在 .team/.gitignore 里维护这一行根相对规则
+const GITIGNORE_RULE = '/.mind.db*';
+const GITIGNORE_COMMENT =
+  '# memloom 的本地记忆库（.mind.db 和它的 -wal / -shm 文件）留在本机，不进 Git。下面这一行由 `crew init --with-memloom` 维护，别的内容随手写。';
 
 const NAME_MAX = 100;
 const TITLE_MAX = 60;
@@ -42,13 +48,18 @@ const FACT_LINE_RE = /^(?:[-*+]\s+|#{1,6}\s+)?FACT-(\d+)\b/;
 const DATE_RE = /(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)/g;
 const LIST_LINE_RE = /^(?:[-*+]|\d+[.)])\s+(.*)$/;
 const RED_LINE_MARK = '【红线】';
+// 标星手艺：顶格列表项，列表符号后面紧跟「★」；可选的 .team/CRAFT.md 和各角色的 CRAFT.md 同一条规则
+const STAR_CRAFT_RE = /^[-*+]\s+★\s*(.*)$/;
+const PROJECT_CRAFT_LABEL = '【项目手艺】';
 
 const USAGE = `用法：node scripts/crew.mjs <子命令> [参数]
 
-  init --project <目录> --name <项目名> [--domain <领域>] [--link-agents-md]
+  init --project <目录> --name <项目名> [--domain <领域>] [--link-agents-md] [--with-memloom]
       在已有的项目目录里建队，只生成 .team/manifest.json、TEAM.md、BRIEF.md。
       重复执行不覆写已有内容、不改 project_id；传入的项目名或领域和已建的不一致会报冲突，什么都不改。
       --link-agents-md：在项目根 AGENTS.md 末尾追加两行速览引导，只追加一次，不动原有内容。
+      --with-memloom：只在 .team/.gitignore 里幂等维护一行 /.mind.db*（已有就不动，没有才在末尾追加），建队时或之后补开都行。
+      脚本不安装、不调用 memloom，也不读写 .mind.db；不带这个开关时连 .gitignore 和 .mind.db 都不碰。
 
   role add --project <目录> <角色名> --title <岗位名称> --scope <职责范围>
       新增角色：只建 .team/roles/<角色名>/ROLE.md、STATE.md，并登记进 TEAM.md 名册。
@@ -63,6 +74,7 @@ const USAGE = `用法：node scripts/crew.mjs <子命令> [参数]
 
   brief --project <目录> [--write]
       汇总项目速览。默认只打印不写文件；加 --write 才刷新 .team/BRIEF.md，并原样保留人工维护的核心红线区。
+      红线依次来自 FACTS.md 里带「【红线】」的事实、可选的 .team/CRAFT.md、各角色 CRAFT.md 里标「★」的手艺，共用 15 条。
 
   inbox file --project <目录> --to <收件角色> --from <提单角色> --slug <标识> --title <标题> --body <交接正文>
       给项目里的另一个角色提交接单：在收件角色的 .team/roles/<角色名>/inbox/ 下取号建单，首次提单才建交接区。
@@ -75,7 +87,7 @@ const USAGE = `用法：node scripts/crew.mjs <子命令> [参数]
       把已解决/已退回的交接单整夹移进 inbox/archive/YYYY-MM/（ISSUE.md 和附件原样保留），并从 ACTIVE.md 去掉这一行。
 
   check --project <目录>
-      离线自检：manifest、名册与 roles/ 目录是否一致、BRIEF/STATE 体积、CRAFT 条数、FACTS 编号与日期，
+      离线自检：manifest、名册与 roles/ 目录是否一致、BRIEF/STATE 体积、CRAFT 条数（含可选的 .team/CRAFT.md）、FACTS 编号与日期，
       以及已经启用的交接区（断链、状态不一致、编号重复）。全部通过返回 0，有问题返回 1 并逐条列出。
 
   export --project <目录> --out <包.tar.gz>
@@ -302,6 +314,8 @@ function teamPaths(project) {
     brief: path.join(team, 'BRIEF.md'),
     facts: path.join(team, 'FACTS.md'),
     roles: path.join(team, 'roles'),
+    craft: path.join(team, 'CRAFT.md'),
+    gitignore: path.join(team, '.gitignore'),
   };
 }
 
@@ -515,14 +529,16 @@ const BRIEF_RED_PLACEHOLDER =
 // ---------------------------------------------------------------- init
 
 function cmdInit(argv) {
-  const { opts, positional } = parseArgs(argv, ['project', 'name', 'domain', 'link-agents-md']);
+  const { opts, positional } = parseArgs(argv, ['project', 'name', 'domain', 'link-agents-md', 'with-memloom']);
   assertNoPositional(positional, 'init');
   const project = resolveProject(opts.project);
   const name = singleLine(opts.name, '--name', { max: NAME_MAX });
   const domain = opts.domain === undefined ? 'custom' : validToken(opts.domain, '--domain');
   const link = opts['link-agents-md'] === true;
+  if (opts['with-memloom'] !== undefined && opts['with-memloom'] !== true) usage('--with-memloom 是开关，后面不跟值（不想启用就不写它）。');
+  const withMemloom = opts['with-memloom'] === true;
 
-  const { team, manifest, teamMd, brief } = teamPaths(project);
+  const { team, manifest, teamMd, brief, gitignore } = teamPaths(project);
   if (link) {
     const agentsStats = guardNoSymlink(path.join(project, 'AGENTS.md'), '项目根 AGENTS.md');
     if (agentsStats && !agentsStats.isFile()) {
@@ -531,6 +547,8 @@ function cmdInit(argv) {
   }
   const teamStats = guardNoSymlink(team, '.team 目录');
   if (teamStats && !teamStats.isDirectory()) fail(`.team 已存在但不是目录（${team}），脚本不会在里面建队；未改动任何文件。`);
+  // 带了 --with-memloom 才去看 .team/.gitignore；链接和错误形态在任何写入之前先拒绝（放在「.team 必须是目录」之后，免得抛出裸系统错误）
+  if (withMemloom) guardPlainFile(gitignore, '.team/.gitignore');
   const existing = readManifestFile(manifest);
   if (existing !== null) {
     const problems = manifestProblems(existing);
@@ -544,7 +562,16 @@ function cmdInit(argv) {
           '脚本不会重置已有项目，也没有改动任何文件。确实要改名或改领域，请手动编辑 .team/manifest.json（project_id 不要动）。',
       );
     }
-    out(`「${name}」已经建过队（project_id：${existing.project_id}），这次没有改动任何文件。`);
+    // 先拒绝后写：名字、领域都对得上才动 .gitignore；写成功之后才打印
+    const action = withMemloom ? ensureGitignore(gitignore) : null;
+    out(
+      action && action !== 'present'
+        ? `「${name}」已经建过队（project_id：${existing.project_id}）。`
+        : `「${name}」已经建过队（project_id：${existing.project_id}），这次没有改动任何文件。`,
+    );
+    if (action === 'present') out(`- .team/.gitignore 里已经有 ${GITIGNORE_RULE} 这一行，未改动`);
+    else if (action === 'created') out(`- .team/.gitignore：新建，写入 ${GITIGNORE_RULE} 这一行`);
+    else if (action === 'appended') out(`- .team/.gitignore：原有内容未动，只在末尾补上 ${GITIGNORE_RULE} 这一行`);
   } else {
     if (teamStats) {
       const entries = fs.readdirSync(team);
@@ -574,6 +601,10 @@ function cmdInit(argv) {
         renderBrief({ name, domain, roster: [], manual: DEFAULT_MANUAL, groups: [], redLines: [] }),
       );
       created.push(brief);
+      if (withMemloom) {
+        writeNew(gitignore, `${GITIGNORE_COMMENT}\n${GITIGNORE_RULE}\n`);
+        created.push(gitignore);
+      }
     } catch (error) {
       rollback(created);
       throw error;
@@ -582,8 +613,31 @@ function cmdInit(argv) {
     out(`- .team/manifest.json（project_id：${manifestData.project_id}）`);
     out('- .team/TEAM.md');
     out('- .team/BRIEF.md');
+    if (withMemloom) out(`- .team/.gitignore（${GITIGNORE_RULE}：memloom 的本地记忆库不进 Git）`);
+  }
+  if (withMemloom) {
+    note('说明：--with-memloom 只维护 .team/.gitignore 里的这一行规则；脚本不安装、不调用 memloom，也不读写 .mind.db。');
   }
   if (link) linkAgentsMd(project);
+}
+
+// 有没有那一行规则：只认整行正好是 /.mind.db*（行尾空白不算）。别的写法（比如不带斜杠的 .mind.db*）是你自己的规则，脚本不替你判断
+function hasGitignoreRule(text) {
+  return toLines(text).some((line) => line.trimEnd() === GITIGNORE_RULE);
+}
+
+// 幂等维护 .team/.gitignore：已有那一行就什么都不动；没有就补上一段说明和这一行（行尾跟随原文件），原有内容一个字节不动
+function ensureGitignore(gitignore) {
+  if (!lstat(gitignore)) {
+    writeNew(gitignore, `${GITIGNORE_COMMENT}\n${GITIGNORE_RULE}\n`);
+    return 'created';
+  }
+  const text = readText(gitignore);
+  if (hasGitignoreRule(text)) return 'present';
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const prefix = text && !text.endsWith('\n') ? eol : '';
+  fs.appendFileSync(gitignore, `${prefix}${`${GITIGNORE_COMMENT}\n${GITIGNORE_RULE}\n`.replaceAll('\n', eol)}`);
+  return 'appended';
 }
 
 function linkAgentsMd(project) {
@@ -747,9 +801,19 @@ function collectStateGroups(rolesDir, roster) {
   }
   return groups;
 }
+// 标星手艺：一条一行，只取列表项本身，缩进的续行不取
+function starCraftLines(text) {
+  const lines = [];
+  for (const raw of toLines(text)) {
+    const match = STAR_CRAFT_RE.exec(raw);
+    if (match && match[1].trim()) lines.push(match[1].trim());
+  }
+  return lines;
+}
 
-// 红线来源：FACTS.md 里带「【红线】」的事实在前，各角色 CRAFT.md 里标「★」的手艺在后
-function collectRedLines(factsPath, rolesDir, roster) {
+// 红线来源：FACTS.md 里带「【红线】」的事实在前，可选的 .team/CRAFT.md（项目级手艺）居中，各角色 CRAFT.md 里标「★」的手艺在后；
+// 三处共用 RED_LINE_LIMIT 条
+function collectRedLines(factsPath, projectCraftPath, rolesDir, roster) {
   const lines = [];
   const factsStats = guardNoSymlink(factsPath, '.team/FACTS.md');
   if (factsStats) {
@@ -761,16 +825,19 @@ function collectRedLines(factsPath, rolesDir, roster) {
       lines.push(`【FACT-${Number(match[1])}】${rest}`);
     }
   }
+  // 项目级手艺：只有标星的条目进速览；文件是链接或别的形态时在读之前就拒绝
+  const projectCraftStats = guardNoSymlink(projectCraftPath, '.team/CRAFT.md');
+  if (projectCraftStats) {
+    if (!projectCraftStats.isFile()) fail('.team/CRAFT.md 不是普通文件。');
+    for (const line of starCraftLines(readText(projectCraftPath))) lines.push(`${PROJECT_CRAFT_LABEL}${line}`);
+  }
   for (const row of roster) {
     const craftPath = path.join(rolesDir, row.slug, 'CRAFT.md');
     const dirStats = guardNoSymlink(path.join(rolesDir, row.slug), `角色目录 .team/roles/${row.slug}`);
     if (!dirStats || !dirStats.isDirectory()) continue;
     const craftStats = guardNoSymlink(craftPath, `roles/${row.slug}/CRAFT.md`);
     if (!craftStats || !craftStats.isFile()) continue;
-    for (const raw of toLines(readText(craftPath))) {
-      const match = /^[-*+]\s+★\s*(.*)$/.exec(raw);
-      if (match && match[1].trim()) lines.push(`【${row.title}的手艺】${match[1].trim()}`);
-    }
+    for (const line of starCraftLines(readText(craftPath))) lines.push(`【${row.title}的手艺】${line}`);
   }
   return lines.slice(0, RED_LINE_LIMIT);
 }
@@ -868,12 +935,12 @@ function cmdBrief(argv) {
   const project = resolveProject(opts.project);
   const manifest = requireInitialized(project);
   const write = opts.write === true;
-  const { brief, facts, roles } = teamPaths(project);
+  const { brief, facts, craft, roles } = teamPaths(project);
   guardRolesDir(roles); // 读任何角色的 STATE/CRAFT 之前先守住 roles
   const { text: teamText, rows } = readRoster(project);
   const manual = readManualRegion(brief);
   const groups = collectStateGroups(roles, rows);
-  const redLines = collectRedLines(facts, roles, rows);
+  const redLines = collectRedLines(facts, craft, roles, rows);
   const text = renderBrief({
     name: manifest.project_name,
     domain: manifest.domain ?? 'custom',
@@ -937,7 +1004,7 @@ function cmdCheck(argv) {
   const { opts, positional } = parseArgs(argv, ['project']);
   assertNoPositional(positional, 'check');
   const project = resolveProject(opts.project);
-  const { team, manifest, teamMd, brief, facts, roles } = teamPaths(project);
+  const { team, manifest, teamMd, brief, facts, craft, roles } = teamPaths(project);
   const problems = [];
   const passed = [];
 
@@ -1059,6 +1126,18 @@ function cmdCheck(argv) {
     problems.push(...result.problems);
   } else {
     passed.push('- FACTS.md：没有（按需创建，可以没有）');
+  }
+  // 项目级手艺 .team/CRAFT.md：有才查（读路径安全、文件形态、40 条硬上限），没有就不提；不查数据库，也不查 memloom 装没装
+  const projectCraftStats = lstat(craft);
+  if (projectCraftStats && projectCraftStats.isSymbolicLink()) problems.push('.team/CRAFT.md 是符号链接。');
+  else if (projectCraftStats && !projectCraftStats.isFile()) problems.push('.team/CRAFT.md 不是普通文件（是目录或其它特殊文件）。');
+  else if (projectCraftStats) {
+    const count = countCraft(readText(craft));
+    if (count > CRAFT_HARD_LIMIT) {
+      problems.push(`.team/CRAFT.md 有 ${count} 条手艺，超过硬上限 ${CRAFT_HARD_LIMIT} 条；请淘汰过时项或把同类手艺合并。`);
+    } else {
+      passed.push(`- CRAFT.md（项目级）：${count} 条手艺（${count > CRAFT_SOFT_LIMIT ? `已过软上限 ${CRAFT_SOFT_LIMIT}，建议合并` : `硬上限 ${CRAFT_HARD_LIMIT}`}）`);
+    }
   }
 
   out(`自检：${project}`);

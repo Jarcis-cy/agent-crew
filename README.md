@@ -82,7 +82,9 @@
     ├── TEAM.md                # ★ 当前项目的动态角色花名册与分工边界
     ├── BRIEF.md               # ★ 自动汇总的项目速览卡（≤ 2000 字：核心避坑 + 当前重点）
     ├── FACTS.md               #   跨角色共享的项目公共事实（按需创建，唯一事实源）
-    ├── .mind.db               #   (.gitignore) 可选：装了 memloom 时用于语义检索与自动凝结
+    ├── CRAFT.md               #   项目级手艺（按需创建；只认「- ★」开头的条目，会进速览）
+    ├── .gitignore             #   (按需) init --with-memloom 才维护：让 memloom 的本地记忆库不进 Git
+    ├── .mind.db               #   (可选) memloom 的本地记忆库；crew 脚本不读不写、打包不带
     ├── archive/               #   归档区（按需生成，只搬不改）
     │   └── roles/YYYY-MM/<角色名>/   # 归档角色的整个目录（crew role archive）
     └── roles/
@@ -101,19 +103,20 @@
 
 ---
 
-## 与 `memloom` 的协作方式（零硬依赖）
+## 与 `memloom` 的协作方式（零硬依赖，可选开启）
 
-- **单独使用 `agent-crew`（100% 可用）**：零外部插件依赖，纯 Markdown + 极简 CLI 脚本即可完整运转，放进任何支持 Skill 的 Agent 都能直接跑。
-- **同时安装了 [memloom](https://github.com/Jarcis-cy/memloom)（自动升级体验）**：
-  - 你的个人底线和跨项目习惯自动由 `memloom` 注入，每个项目零配置直接生效；
-  - 项目内可开启 `.team/.mind.db`，让本项目角色的经历也能享受本地 0.6B 语义检索、后台自动凝结与过时淘汰，并自动刷新导出 `.team/BRIEF.md` 和 `CRAFT.md`；
-  - 在具体项目里冒出的跨项目通用经验，可以直接升格回你的个人记忆层，带进下一个完全不同的项目。
+- **单独使用 `agent-crew`（100% 可用）**：零外部插件依赖，纯 Markdown + 极简 CLI 脚本即可完整运转，放进任何支持 Skill 的 Agent 都能直接跑。不装 `memloom` 不会少任何功能，脚本也不会去探测它装没装。
+- **同时安装了 [memloom](https://github.com/Jarcis-cy/memloom)（可选联动）**，两边只靠几条约定接在一起，`agent-crew` 这一侧现在能做到的是：
+  - 建队时加 `init --with-memloom`（建好之后随时可以补开），脚本只在 `.team/.gitignore` 里幂等维护一行 `/.mind.db*`，让 memloom 放在 `.team/` 下的本地记忆库（`.mind.db` 和它的 `-wal` / `-shm` 文件）不进 Git。不带这个开关，脚本不探测、不调用、不安装 memloom，也不碰 `.gitignore` 和 `.mind.db`；
+  - 项目级手艺写在可选的 `.team/CRAFT.md` 里，和角色手艺同一套写法。`crew brief` 只认以「- ★」开头的条目，按「`FACTS.md` 的红线 → 项目手艺 → 各角色手艺」的顺序挑进速览，三处共用 15 条、全文不超过 2,000 字；`crew check` 只在这个文件存在时查它的 40 条硬上限、读路径和文件形态，不读数据库，也不会说「memloom 就绪」；
+  - 这条通道是单向的：`agent-crew` 只读 Markdown，从不读 SQLite；`.team/manifest.json` 里的 `project_id` 是稳定的项目身份，供 memloom 认项目。手写的项目 Markdown 永远归项目所有。
+- **现阶段的状态（如实说）**：memloom 那一侧——把凝结出的手艺以「- ★」条目写进 `.team/CRAFT.md`、需要时调用 `crew brief --write` 刷新速览、把个人底线注入每个项目、把项目里的通用经验升格回个人记忆——还在 memloom 的后续阶段（M4）。两个仓库目前只是约定对齐，**还没有真正接通过，也没有做过跨仓实测**；在那之前 `.team/CRAFT.md` 里只能是你手写的。
 
 ## 当前进度：建队自检、角色交接、打包迁移三条链路已经能跑
 
-仓库现在提供三条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检；`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档；`export` 把整个 `.team/` 打成带 sha256 清单的 `.tar.gz`（自动排除缓存、锁、临时文件和疑似凭据）、`import` 还原到干净目录或合并进同一个项目、`craft-pack export` / `import` 把一个角色的手艺带到下一个项目。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，包的格式、排除规则和合并方式在 [references/PORTABLE.md](references/PORTABLE.md)；`examples/` 里有两份跨领域示例（软件研发班底、短视频制片班底），各自 README 的命令可以原样运行；离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs tests/crew-portable.test.mjs`。
+仓库现在提供三条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`；加 `--with-memloom` 才多一个只含一行忽略规则的 `.gitignore`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检；`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档；`export` 把整个 `.team/` 打成带 sha256 清单的 `.tar.gz`（自动排除缓存、锁、临时文件和疑似凭据）、`import` 还原到干净目录或合并进同一个项目、`craft-pack export` / `import` 把一个角色的手艺带到下一个项目。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，包的格式、排除规则和合并方式在 [references/PORTABLE.md](references/PORTABLE.md)；`examples/` 里有两份跨领域示例（软件研发班底、短视频制片班底），各自 README 的命令可以原样运行；离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs tests/crew-portable.test.mjs`。
 
-这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）；与 memloom 的联动（读写 `.mind.db`、把凝结结果刷回 `CRAFT.md` 和 `BRIEF.md`）仍是后续计划，导出时只是不打包 `.mind.db*`。
+这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）。和 memloom 的联动只做了 `agent-crew` 这一侧的兼容口——`init --with-memloom` 维护 `.team/.gitignore` 里的 `/.mind.db*`，`brief` / `check` 认得可选的 `.team/CRAFT.md`；脚本始终不读写 `.mind.db`、不安装也不调用 memloom，导出时不打包 `.mind.db*`（`.gitignore` 和 `CRAFT.md` 是普通文字，照常随包走）。memloom 那一侧要等它的 M4，两仓真正接通后再实测，现在没有、也不声称已经联动。
 
 ---
 

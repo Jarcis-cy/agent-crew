@@ -194,6 +194,171 @@ test('init --link-agents-md：只在末尾追加两行一次；默认不碰根 A
   assert.ok(!fs.existsSync(team(linkedDir)));
 });
 
+test('init --with-memloom：只在显式开关时幂等维护 .team/.gitignore 的 /.mind.db*；老项目可以补开，原有内容、行尾和 project_id 不动；链接或目录先拒绝；不带开关连看都不看', (t) => {
+  // 不带开关：还是只有三个文件；.gitignore 不出现，已有的 .mind.db 也不碰
+  const plain = newDir('plain-db');
+  init(plain, '随手记');
+  assert.deepEqual(fs.readdirSync(team(plain)).sort(), ['BRIEF.md', 'TEAM.md', 'manifest.json']);
+  write(team(plain, '.mind.db'), '假装是个数据库');
+  init(plain, '随手记');
+  assert.equal(read(team(plain, '.mind.db')), '假装是个数据库');
+  assert.ok(!fs.existsSync(team(plain, '.gitignore')));
+
+  // 建队时带开关：多出第四个文件，里面有一行 /.mind.db*
+  const dir = newDir('with-db');
+  const first = init(dir, '科技短视频系列', ['--domain', 'short-video', '--with-memloom']);
+  assert.match(first.stdout, /- \.team\/\.gitignore（\/\.mind\.db\*：memloom 的本地记忆库不进 Git）/);
+  assert.match(first.stderr, /不安装、不调用 memloom，也不读写 \.mind\.db/);
+  assert.deepEqual(fs.readdirSync(team(dir)).sort(), ['.gitignore', 'BRIEF.md', 'TEAM.md', 'manifest.json']);
+  const fresh = read(team(dir, '.gitignore'));
+  assert.ok(fresh.endsWith('\n/.mind.db*\n'), '规则独占一行，前面是说明');
+  const manifestBefore = read(team(dir, 'manifest.json'));
+
+  // 重复带开关：幂等，一个字节不改，输出如实说「没改动」
+  const again = init(dir, '科技短视频系列', ['--domain', 'short-video', '--with-memloom']);
+  assert.match(again.stdout, /这次没有改动任何文件。\n- \.team\/\.gitignore 里已经有 \/\.mind\.db\* 这一行，未改动/);
+  assert.equal(read(team(dir, '.gitignore')), fresh);
+  assert.equal(read(team(dir, 'manifest.json')), manifestBefore);
+
+  // 不带开关建的旧项目之后补开：只在末尾追加，原有内容和 CRLF 行尾不动，project_id 不变
+  const old = newDir('old-db');
+  init(old, '结算系统重构', ['--domain', 'software']);
+  write(team(old, '.gitignore'), '# 我自己的规则\r\nnode_modules/\r\n');
+  const projectId = JSON.parse(read(team(old, 'manifest.json'))).project_id;
+  const late = init(old, '结算系统重构', ['--domain', 'software', '--with-memloom']);
+  assert.match(late.stdout, /已经建过队（project_id：[0-9a-f-]+）。\n- \.team\/\.gitignore：原有内容未动，只在末尾补上 \/\.mind\.db\* 这一行/);
+  const appended = read(team(old, '.gitignore'));
+  assert.ok(appended.startsWith('# 我自己的规则\r\nnode_modules/\r\n'), '原有内容逐字节保留');
+  assert.ok(appended.endsWith('\r\n/.mind.db*\r\n'), '追加的部分跟随 CRLF');
+  assert.equal(appended.split('\r\n').length - 1, appended.split('\n').length - 1, '没有混进 LF 行尾');
+  assert.equal(JSON.parse(read(team(old, 'manifest.json'))).project_id, projectId);
+
+  // 旧项目根本没有 .gitignore：新建一个；原文件末尾没有换行：先补一个换行再追加
+  const none = newDir('no-gitignore');
+  init(none, '没有忽略文件');
+  assert.match(init(none, '没有忽略文件', ['--with-memloom']).stdout, /- \.team\/\.gitignore：新建，写入 \/\.mind\.db\* 这一行/);
+  assert.equal(read(team(none, '.gitignore')), fresh);
+  const noEol = newDir('no-eol');
+  init(noEol, '没有结尾换行');
+  write(team(noEol, '.gitignore'), '*.log');
+  init(noEol, '没有结尾换行', ['--with-memloom']);
+  assert.equal(read(team(noEol, '.gitignore')), `*.log\n${fresh}`);
+
+  // 已经有这一行（前后有别的内容、行尾带空格也算）：什么都不动
+  const has = newDir('has-rule');
+  init(has, '已有规则');
+  const mine = 'dist/\n/.mind.db*   \n.env\n';
+  write(team(has, '.gitignore'), mine);
+  assert.match(init(has, '已有规则', ['--with-memloom']).stdout, /这次没有改动任何文件。/);
+  assert.equal(read(team(has, '.gitignore')), mine);
+
+  // 名字或领域对不上的旧项目：先报冲突，.gitignore 一个字节不动
+  fails(run(['init', '--project', old, '--name', '别的项目', '--with-memloom']), /不一致/);
+  assert.equal(read(team(old, '.gitignore')), appended);
+
+  // .team/.gitignore 是符号链接：拒绝，链接目标不被写入；不带开关的 init 不看这个文件，照常幂等
+  const outside = newDir('outside-gitignore');
+  const real = path.join(outside, '.gitignore');
+  write(real, '外面的原文件\n');
+  const linked = newDir('linked-gitignore');
+  init(linked, '链接');
+  if (symlink(real, team(linked, '.gitignore'), t)) {
+    const result = fails(run(['init', '--project', linked, '--name', '链接', '--with-memloom']), /\.team\/\.gitignore.*符号链接/);
+    assert.equal(result.stdout, '', '拒绝时不输出成功信息');
+    assert.equal(read(real), '外面的原文件\n');
+    assert.match(init(linked, '链接').stdout, /这次没有改动任何文件/);
+    assert.equal(read(real), '外面的原文件\n');
+    fs.unlinkSync(team(linked, '.gitignore'));
+  }
+
+  // .team/.gitignore 是目录：同样拒绝，不把它当文件覆盖
+  const asDir = newDir('dir-gitignore');
+  init(asDir, '目录');
+  fs.mkdirSync(team(asDir, '.gitignore'));
+  fails(run(['init', '--project', asDir, '--name', '目录', '--with-memloom']), /\.team\/\.gitignore.*不是普通文件.*未改动任何文件/);
+  assert.ok(fs.statSync(team(asDir, '.gitignore')).isDirectory());
+
+  // 开关后面跟了值：用法错误，不建队；和 --link-agents-md 一起用没问题
+  const valued = newDir('valued');
+  assert.equal(run(['init', '--project', valued, '--name', 'x', '--with-memloom=false']).code, 2);
+  assert.ok(!fs.existsSync(team(valued)));
+  const both = newDir('both');
+  init(both, '两个开关', ['--link-agents-md', '--with-memloom']);
+  assert.ok(fs.existsSync(path.join(both, 'AGENTS.md')));
+  assert.ok(fs.existsSync(team(both, '.gitignore')));
+});
+
+test('项目级手艺 .team/CRAFT.md：有才读，标「★」的条目排在 FACTS 红线之后、各角色手艺之前并共用 15 条；没有这个文件时速览与自检一字不差；check 只在存在时查条数和形态', (t) => {
+  const dir = newDir('craft');
+  init(dir, '内容策划', ['--domain', 'research']);
+  addRole(dir, 'researcher', '资料检索', '负责找资料');
+  addRole(dir, 'writer', '主笔', '负责写稿');
+  write(team(dir, 'FACTS.md'), '# 项目公共事实\n\n- FACT-1【红线】2026-11-21 所有数字必须带口径（analyst 维护）\n');
+  write(team(dir, 'roles', 'writer', 'CRAFT.md'), '# 手艺\n\n- ★ 角色的标星手艺。\n');
+  const before = ok(run(['brief', '--project', dir])).stdout;
+  const plainCheck = run(['check', '--project', dir]);
+  assert.equal(plainCheck.code, 0);
+  assert.doesNotMatch(plainCheck.stdout, /项目级/, '没有 .team/CRAFT.md 时不提它');
+  assert.doesNotMatch(plainCheck.stdout + plainCheck.stderr, /memloom/i, '自检不报 memloom 就绪之类的话');
+
+  // 手写普通条、标星条、续行和注释块并存：只有标星的那一行进速览
+  write(
+    team(dir, 'CRAFT.md'),
+    ['# 项目手艺', '', '<!-- memloom:start -->', '- ★ 项目的标星手艺。', '  这是续行，不进速览。', '<!-- memloom:end -->', '- 手写的普通条目，不进速览。', ''].join('\n'),
+  );
+  const preview = ok(run(['brief', '--project', dir])).stdout;
+  assert.match(preview, /## 避坑红线（自动汇总）\n\n- 【FACT-1】2026-11-21 所有数字必须带口径（analyst 维护）\n- 【项目手艺】项目的标星手艺。\n- 【主笔的手艺】角色的标星手艺。\n/);
+  assert.doesNotMatch(preview, /普通条目|续行|memloom/);
+  assert.equal(preview.replace('\n- 【项目手艺】项目的标星手艺。', ''), before, '除了多出来的那一条红线，速览其余部分一字不差');
+  ok(run(['brief', '--project', dir, '--write']));
+  assert.equal(read(team(dir, 'BRIEF.md')), preview);
+  assert.ok(charCount(preview) <= 2000);
+  const craftCheck = run(['check', '--project', dir]);
+  assert.equal(craftCheck.code, 0);
+  assert.match(craftCheck.stdout, /- CRAFT\.md（项目级）：2 条手艺（硬上限 40）/);
+
+  // 15 条是三处共用的：13 条事实红线 + 3 条项目手艺 + 2 条角色手艺，只放得下前 15 条
+  const many = newDir('craft-many');
+  init(many, '很多红线');
+  addRole(many, 'writer', '主笔', '负责写稿');
+  write(team(many, 'FACTS.md'), `${Array.from({ length: 13 }, (_, i) => `- FACT-${i + 1}【红线】2026-11-21 第 ${i + 1} 条红线。`).join('\n')}\n`);
+  write(team(many, 'CRAFT.md'), '- ★ 项目手艺一\n- ★ 项目手艺二\n- ★ 项目手艺三\n');
+  write(team(many, 'roles', 'writer', 'CRAFT.md'), '- ★ 角色手艺一\n- ★ 角色手艺二\n');
+  const text = ok(run(['brief', '--project', many])).stdout;
+  const red = text.slice(text.indexOf('## 避坑红线（自动汇总）'));
+  assert.match(red, /- 【FACT-13】2026-11-21 第 13 条红线。\n- 【项目手艺】项目手艺一\n- 【项目手艺】项目手艺二\n/);
+  assert.doesNotMatch(red, /项目手艺三|角色手艺/);
+
+  // 超过 40 条硬上限：check 报问题
+  write(team(dir, 'CRAFT.md'), `# 太多\n\n${Array.from({ length: 41 }, (_, i) => `- 第 ${i + 1} 条`).join('\n')}\n`);
+  const over = run(['check', '--project', dir]);
+  assert.equal(over.code, 1);
+  assert.match(over.stdout, /\.team\/CRAFT\.md 有 41 条手艺，超过硬上限 40 条；请淘汰过时项或把同类手艺合并。/);
+
+  // 符号链接：brief 两种模式都在读之前拒绝、BRIEF 不更新，也不顺着链接读到外面的内容；check 报问题
+  const outside = newDir('craft-outside');
+  write(path.join(outside, 'CRAFT.md'), '- ★ 项目外的秘密手艺\n');
+  fs.rmSync(team(dir, 'CRAFT.md'));
+  if (symlink(path.join(outside, 'CRAFT.md'), team(dir, 'CRAFT.md'), t)) {
+    const briefBefore = read(team(dir, 'BRIEF.md'));
+    for (const args of [['brief', '--project', dir], ['brief', '--project', dir, '--write']]) {
+      const result = fails(run(args), /\.team\/CRAFT\.md.*符号链接/);
+      assert.doesNotMatch(result.stdout + result.stderr, /项目外的秘密/);
+    }
+    assert.equal(read(team(dir, 'BRIEF.md')), briefBefore, 'BRIEF.md 没有被更新');
+    const linked = run(['check', '--project', dir]);
+    assert.equal(linked.code, 1);
+    assert.match(linked.stdout, /\.team\/CRAFT\.md 是符号链接。/);
+    assert.doesNotMatch(linked.stdout + linked.stderr, /项目外的秘密/);
+    fs.unlinkSync(team(dir, 'CRAFT.md'));
+  }
+
+  // 目录：brief 拒绝，check 报问题
+  fs.mkdirSync(team(dir, 'CRAFT.md'));
+  fails(run(['brief', '--project', dir]), /\.team\/CRAFT\.md 不是普通文件/);
+  assert.match(fails(run(['check', '--project', dir])).stdout, /\.team\/CRAFT\.md 不是普通文件（是目录或其它特殊文件）。/);
+});
+
 // ---------------------------------------------------------------- role
 
 test('role add / role list / check：软件研发和短视频两个项目各建各的班底，互不影响', () => {
@@ -678,6 +843,7 @@ test('坏的文件形态：提前拒绝、不先建队、不把目录当成已�
   write(team(teamFile), '不是目录');
   for (const args of [
     ['init', '--project', teamFile, '--name', 'x'],
+    ['init', '--project', teamFile, '--name', 'x', '--with-memloom'],
     ['role', 'add', '--project', teamFile, 'backend', '--title', '后端', '--scope', '接口'],
     ['brief', '--project', teamFile],
     ['check', '--project', teamFile],
@@ -723,7 +889,8 @@ test('坏的文件形态：提前拒绝、不先建队、不把目录当成已�
 test('SKILL.md 里的命令示例原样跑通（只替换路径占位），导出、导入、手艺包的示例也在其中', () => {
   const skill = read(path.join(REPO, 'SKILL.md'));
   assert.match(skill, /^---\nname: agent-crew\ndescription: [^\n]+\n---\n/, '开头是必要的 YAML 头');
-  for (const command of ['export --project', 'import --project', 'craft-pack export', 'craft-pack import']) {
+  for (const command of ['init --project', 'export --project', 'import --project', 'craft-pack export', 'craft-pack import']) {
+    assert.ok(skill.includes('--with-memloom'), 'SKILL.md 讲了可选的 --with-memloom 开关');
     assert.ok(skill.includes(`crew.mjs ${command}`), `SKILL.md 展示了已支持的命令：${command}`);
   }
 
@@ -736,7 +903,7 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），导�
     }
     if (inFence && line.startsWith('node ')) commands.push(line);
   }
-  assert.equal(commands.length, 20, 'SKILL.md 里应有 20 条可运行示例');
+  assert.equal(commands.length, 21, 'SKILL.md 里应有 21 条可运行示例');
 
   const dir = newDir('skill');
   const fresh = newDir('skill-fresh'); // 示例里的 <新项目目录>：一个空着的已有目录
@@ -751,14 +918,18 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），导�
     assert.equal(tokens[1], CREW, '示例里的脚本路径就是仓库里的 scripts/crew.mjs');
     return ok(run(tokens.slice(2)));
   };
-  commands.slice(0, 8).forEach(exec);
+  commands.slice(0, 9).forEach(exec);
+  assert.ok(read(team(dir, '.gitignore')).endsWith('\n/.mind.db*\n'), '第 9 条：--with-memloom 在 .team/.gitignore 里写了 /.mind.db*');
+  assert.ok(!fs.existsSync(team(dir, '.mind.db')), '开关不创建、也不需要 .mind.db');
+  // 项目级手艺：按 SKILL 的写法手工建 .team/CRAFT.md，一条标星、一条普通
+  write(team(dir, 'CRAFT.md'), '# 项目手艺\n\n- ★ 片头固定 3 秒，谁也不能改。\n- 手写的普通条目，不进速览。\n');
   assert.ok(fs.existsSync(team(dir, 'roles', 'director', 'STATE.md')));
   assert.ok(fs.existsSync(team(dir, 'roles', 'editor', 'ROLE.md')));
   assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演、`editor` 剪辑'));
   assert.ok(read(path.join(dir, 'AGENTS.md')).endsWith('## 项目团队速览\n开始本项目工作前，请先阅读 `.team/BRIEF.md` 了解当前重点与避坑事项。\n'));
 
-  // 第 9–15 条：提单 → 推进 → 结案 → 归档单子 → 归档角色 → 刷新速览 → 自检
-  commands.slice(8, 15).forEach(exec);
+  // 第 10–16 条：提单 → 推进 → 结案 → 归档单子 → 归档角色 → 刷新速览 → 自检
+  commands.slice(9, 16).forEach(exec);
   assert.ok(!fs.existsSync(team(dir, 'roles', 'editor')), '归档的角色不在 roles/ 下了');
   const months = fs.readdirSync(team(dir, 'archive', 'roles')).filter((name) => /^\d{4}-\d{2}$/.test(name));
   assert.equal(months.length, 1);
@@ -772,15 +943,20 @@ test('SKILL.md 里的命令示例原样跑通（只替换路径占位），导�
   assert.ok(read(team(dir, 'BRIEF.md')).includes('`director` 导演'));
   assert.match(ok(run(['role', 'list', '--project', dir])).stdout, /共有 1 个角色：\n- director/);
   assert.equal(run(['check', '--project', dir]).code, 0);
+  assert.match(read(team(dir, 'BRIEF.md')), /- 【项目手艺】片头固定 3 秒，谁也不能改。/, '项目级标星手艺进了速览');
+  assert.doesNotMatch(read(team(dir, 'BRIEF.md')), /普通条目/, '没标星的项目手艺不进速览');
+  assert.match(ok(run(['check', '--project', dir])).stdout, /- CRAFT\.md（项目级）：2 条手艺/);
 
   // 最后 5 条：导出项目包 → 导入空目录 → 自检；然后导演在原项目里又写了手艺（示例说明里的假设）→ 导出手艺包 → 追加到新项目里导演的 CRAFT.md
-  commands.slice(15, 18).forEach(exec);
+  commands.slice(16, 19).forEach(exec);
   const craft = team(dir, 'roles', 'director', 'CRAFT.md');
   write(craft, '# 导演手艺\n\n- 先定节奏再补画面。\n  来源：第 2 集返工，2026-11-20。\n- ★ 字号不小于 1080p 画布下的 48px。\n');
-  commands.slice(18).forEach(exec);
+  commands.slice(19).forEach(exec);
   const projectId = JSON.parse(read(team(dir, 'manifest.json'))).project_id;
   assert.equal(JSON.parse(read(team(fresh, 'manifest.json'))).project_id, projectId, '导入干净目录后 project_id 不变');
   assert.equal(fs.readdirSync(team(fresh, 'roles')).join(), 'director', '归档掉的 editor 只在 archive/ 里，不回到 roles/');
+  assert.equal(read(team(fresh, '.gitignore')), read(team(dir, '.gitignore')), '.team/.gitignore 是普通文字，随项目包原样带走');
+  assert.equal(read(team(fresh, 'CRAFT.md')), read(team(dir, 'CRAFT.md')), '项目级手艺也随包带走');
   assert.ok(fs.existsSync(team(fresh, 'archive', 'roles', months[0], 'editor', 'ROLE.md')), '归档角色随包还原');
   assert.equal(run(['check', '--project', fresh]).code, 0);
   const importedCraft = read(team(fresh, 'roles', 'director', 'CRAFT.md'));
