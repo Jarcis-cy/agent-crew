@@ -116,6 +116,8 @@
 
 仓库现在提供三条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`；加 `--with-memloom` 才多一个只含一行忽略规则的 `.gitignore`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检；`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档；`export` 把整个 `.team/` 打成带 sha256 清单的 `.tar.gz`（自动排除缓存、锁、临时文件和疑似凭据）、`import` 还原到干净目录或合并进同一个项目、`craft-pack export` / `import` 把一个角色的手艺带到下一个项目。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，包的格式、排除规则和合并方式在 [references/PORTABLE.md](references/PORTABLE.md)；`examples/` 里有两份跨领域示例（软件研发班底、短视频制片班底），各自 README 的命令可以原样运行；离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs tests/crew-portable.test.mjs`。
 
+可选的 Pi 派发选模可按任务难度、候选顺序和禁用规则选择子模型；启用方式和限制见 [Pi 选模说明](references/PI-MODEL-ROUTING.md)。普通 crew 命令不依赖 Pi。
+
 这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）。和 memloom 的联动在 `agent-crew` 这一侧只有一个兼容口——`init --with-memloom` 维护 `.team/.gitignore` 里的 `/.mind.db*`，`brief` / `check` 认得可选的 `.team/CRAFT.md`；脚本始终不读写 `.mind.db`、不安装也不调用 memloom，导出时不打包 `.mind.db*`（`.gitignore` 和 `CRAFT.md` 是普通文字，照常随包走）。memloom 往 `.team/CRAFT.md` 单向写它自管的那一段、需要时调用 `crew brief --write`，这些发生在它那一侧，两仓的联动已经实测过（见上一节）；本仓不为此增加任何依赖。
 
 ---
