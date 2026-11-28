@@ -1230,7 +1230,8 @@ const cellText = (raw) => raw.trim().replace(/\\(.)/g, '$1');
 // 锁就是 .team/.crew.lock 一个文件：用「独占新建」抢到才算持锁，里面记着持有进程的 pid 和开始时间。
 // 抢不到就隔一小会儿再试；等太久就报错退出，绝不绕过锁硬写。
 // 脚本只删自己抢到的锁（pid 和开始时间都对得上才删），从不自动清掉别人留下的锁：锁里记的进程已经不在了，
-// 也只是立即拒绝并告诉人怎么处理。自动接管看起来省事，但两个等待者同时判定「残留」时会误删对方刚抢到的新锁，
+// 也只是立即拒绝并告诉人怎么处理（Linux 上进程退出后没人收尸，会以僵尸状态一直占着 pid，这也算「已经不在了」，见 lockOwner）。
+// 自动接管看起来省事，但两个等待者同时判定「残留」时会误删对方刚抢到的新锁，
 // 互斥就不可靠了。只对同一台机器上的命令有效。
 
 // 因为锁而拒绝时给人看的处理顺序
@@ -1240,7 +1241,38 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// 看锁是谁持有的：alive＝那个进程还在；ended＝记着的进程已经不在了；
+// Linux 的 /proc/<pid>/stat 开头是「pid (进程名) 状态 父进程 …」。进程名被一对括号包着，里面还可能有空格和括号
+// （Node 的线程就叫 (MainThread)），所以状态取最后一个「)」之后的第一个字母。内容不是这个样子就返回 null。
+function procStateOf(statText) {
+  if (typeof statText !== 'string' || !/^\d+\s/.test(statText)) return null;
+  const close = statText.lastIndexOf(')');
+  const match = close < 0 ? null : /^\s*(\S)/.exec(statText.slice(close + 1));
+  return match ? match[1] : null;
+}
+
+// 持锁进程在 Linux 上是不是其实已经结束：kill(pid, 0) 成功只说明这个 pid 还有人占着；进程退出后没人收尸时
+// （没有 init / tini 的容器里很常见），它会一直以僵尸状态占着 pid。ended＝僵尸（Z）、已死（X、x），或者读 stat 时进程已经没了；
+// alive＝还在跑；unknown＝不在 Linux、这台机器没有可用的 /proc、读不了或看不懂——都按老办法当它还活着，绝不因为看不懂就让人清锁。
+function linuxOwnerState(pid) {
+  if (process.platform !== 'linux') return 'unknown';
+  try {
+    readText('/proc/self/stat'); // 连自己这一份都读不了，说明根本没有可用的 /proc，那就什么都别判断
+  } catch {
+    return 'unknown';
+  }
+  let text;
+  try {
+    text = readText(`/proc/${pid}/stat`);
+  } catch (error) {
+    // 上一步 kill 还成功、这一步已经没了：进程就是在这两步之间退出并被收走了。别的读取错误不下结论
+    return error.code === 'ENOENT' ? 'ended' : 'unknown';
+  }
+  const state = procStateOf(text);
+  if (state === 'Z' || state === 'X' || state === 'x') return 'ended';
+  return state ? 'alive' : 'unknown';
+}
+
+// 看锁是谁持有的：alive＝那个进程还在；ended＝记着的进程已经不在了（包括 Linux 上只剩一个僵尸的情况）；
 // unknown＝内容读不懂或 pid 不合法（可能正写到一半，也可能被人改过），不能当成已经结束
 function lockOwner(file) {
   let data = null;
@@ -1261,6 +1293,8 @@ function lockOwner(file) {
   } catch (error) {
     alive = error.code !== 'ESRCH';
   }
+  // kill 成功也可能只是个没人收尸的僵尸：进程其实已经结束了，只是还占着 pid
+  if (alive && linuxOwnerState(pid) === 'ended') alive = false;
   return { state: alive ? 'alive' : 'ended', pid, started, text };
 }
 
@@ -2235,5 +2269,5 @@ export {
   CrewError, UsageError, fail, usage, out, note, fmt, parseArgs, assertNoPositional, resolveProject, lstat, guardNoSymlink,
   guardDir, guardPlainFile, guardRolesDir, teamPaths, requireInitialized, manifestProblems, readRoster, parseRoster, renderRoster,
   replaceRegion, ROSTER_START, ROSTER_END, withProjectLock, runTx, writeNew, writeAtomic, countCraft, roleArg, requireRoleDir,
-  localDate, SLUG_RE, SCHEMA_VERSION, CRAFT_HARD_LIMIT,
+  localDate, SLUG_RE, SCHEMA_VERSION, CRAFT_HARD_LIMIT, procStateOf,
 };

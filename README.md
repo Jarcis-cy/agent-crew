@@ -106,17 +106,17 @@
 ## 与 `memloom` 的协作方式（零硬依赖，可选开启）
 
 - **单独使用 `agent-crew`（100% 可用）**：零外部插件依赖，纯 Markdown + 极简 CLI 脚本即可完整运转，放进任何支持 Skill 的 Agent 都能直接跑。不装 `memloom` 不会少任何功能，脚本也不会去探测它装没装。
-- **同时安装了 [memloom](https://github.com/Jarcis-cy/memloom)（可选联动）**，两边只靠几条约定接在一起，`agent-crew` 这一侧现在能做到的是：
+- **同时安装了 [memloom](https://github.com/Jarcis-cy/memloom)（可选联动）**，两边只靠项目目录里的几份 Markdown 和一个项目身份接在一起，`agent-crew` 这一侧做的是：
   - 建队时加 `init --with-memloom`（建好之后随时可以补开），脚本只在 `.team/.gitignore` 里幂等维护一行 `/.mind.db*`，让 memloom 放在 `.team/` 下的本地记忆库（`.mind.db` 和它的 `-wal` / `-shm` 文件）不进 Git。不带这个开关，脚本不探测、不调用、不安装 memloom，也不碰 `.gitignore` 和 `.mind.db`；
   - 项目级手艺写在可选的 `.team/CRAFT.md` 里，和角色手艺同一套写法。`crew brief` 只认以「- ★」开头的条目，按「`FACTS.md` 的红线 → 项目手艺 → 各角色手艺」的顺序挑进速览，三处共用 15 条、全文不超过 2,000 字；`crew check` 只在这个文件存在时查它的 40 条硬上限、读路径和文件形态，不读数据库，也不会说「memloom 就绪」；
   - 这条通道是单向的：`agent-crew` 只读 Markdown，从不读 SQLite；`.team/manifest.json` 里的 `project_id` 是稳定的项目身份，供 memloom 认项目。手写的项目 Markdown 永远归项目所有。
-- **现阶段的状态（如实说）**：memloom 那一侧——把凝结出的手艺以「- ★」条目写进 `.team/CRAFT.md`、需要时调用 `crew brief --write` 刷新速览、把个人底线注入每个项目、把项目里的通用经验升格回个人记忆——还在 memloom 的后续阶段（M4）。两个仓库目前只是约定对齐，**还没有真正接通过，也没有做过跨仓实测**；在那之前 `.team/CRAFT.md` 里只能是你手写的。
+- **memloom 那一侧现在是什么样（如实说）**：memloom 已经把这一头接通了。它把自己凝结出的原则写成「- ★ 触发场景：行动准则」这样的条目，**单向**写进项目的 `.team/CRAFT.md` 和已有角色的 `.team/roles/<角色名>/CRAFT.md` 里由它自管的一段（`<!-- memloom:craft:start -->` 到 `<!-- memloom:craft:end -->` 之间）：段外你手写的文字一个字节不动，手写加生成合计照样不超过 40 条，放不下就少写并在它自己的回执里说明，不截半句；它从不把这些 Markdown 反写回自己的数据库。`BRIEF.md` 只有 `crew brief --write` 这一个渲染器：memloom 不另写一份速览，只有你明确把可信的 `crew.mjs` 绝对路径配给它（`MEMLOOM_CREW_CLI`）时，它才调用这一条命令来刷新，没配就如实提示你手动刷新。这条联动做过跨仓实测：memloom 仓库的离线测试里有一条用真实 `crew.mjs` 跑的用例（`tests/host-interop.test.ts`），从建队、加角色、生成项目和角色手艺、刷新速览且人工红线区原样，到自检、打包不带数据库，已经对着本仓已发布的版本实跑通过。约定的全文在 memloom 仓库的 `docs/HOST-CONTRACT.md`（第 7 节「和 agent-crew 的单向联动」）。对 `agent-crew` 来说这些都是可选的：它不安装、不调用、不读取 memloom，也不读数据库，没装 memloom 时上面的命令一个不少、照常能用。
 
 ## 当前进度：建队自检、角色交接、打包迁移三条链路已经能跑
 
 仓库现在提供三条可用链路（只需要 Node 24，不联网、不装依赖）：用 `scripts/crew.mjs` 在一个已有项目里 `init` 建队（只生成 `manifest.json`、`TEAM.md`、`BRIEF.md`；加 `--with-memloom` 才多一个只含一行忽略规则的 `.gitignore`）、`role add` / `role list` / `role archive` 增列、列出、归档角色、`brief --write` 汇总不超过 2,000 字的项目速览、`check` 做离线自检；`inbox file` / `inbox status` / `inbox archive` 给另一个角色提交接单、推进到结案并整夹归档；`export` 把整个 `.team/` 打成带 sha256 清单的 `.tar.gz`（自动排除缓存、锁、临时文件和疑似凭据）、`import` 还原到干净目录或合并进同一个项目、`craft-pack export` / `import` 把一个角色的手艺带到下一个项目。命令、文件约定和上限都写在 [SKILL.md](SKILL.md)，交接的细则在 [references/INBOX.md](references/INBOX.md)，包的格式、排除规则和合并方式在 [references/PORTABLE.md](references/PORTABLE.md)；`examples/` 里有两份跨领域示例（软件研发班底、短视频制片班底），各自 README 的命令可以原样运行；离线回归是 `node --test tests/crew.test.mjs tests/crew-inbox.test.mjs tests/crew-portable.test.mjs`。
 
-这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）。和 memloom 的联动只做了 `agent-crew` 这一侧的兼容口——`init --with-memloom` 维护 `.team/.gitignore` 里的 `/.mind.db*`，`brief` / `check` 认得可选的 `.team/CRAFT.md`；脚本始终不读写 `.mind.db`、不安装也不调用 memloom，导出时不打包 `.mind.db*`（`.gitignore` 和 `CRAFT.md` 是普通文字，照常随包走）。memloom 那一侧要等它的 M4，两仓真正接通后再实测，现在没有、也不声称已经联动。
+这一段刻意只做这些：模板暂时内嵌在脚本里（避免两处维护）。和 memloom 的联动在 `agent-crew` 这一侧只有一个兼容口——`init --with-memloom` 维护 `.team/.gitignore` 里的 `/.mind.db*`，`brief` / `check` 认得可选的 `.team/CRAFT.md`；脚本始终不读写 `.mind.db`、不安装也不调用 memloom，导出时不打包 `.mind.db*`（`.gitignore` 和 `CRAFT.md` 是普通文字，照常随包走）。memloom 往 `.team/CRAFT.md` 单向写它自管的那一段、需要时调用 `crew brief --write`，这些发生在它那一侧，两仓的联动已经实测过（见上一节）；本仓不为此增加任何依赖。
 
 ---
 

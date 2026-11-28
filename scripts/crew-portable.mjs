@@ -800,17 +800,31 @@ function cmdImport(argv) {
       );
     }
   }
-  const plan = clean ? planClean(pkg) : mode === 'merge' ? planMerge(project, pkg) : planReplace(project, pkg);
-  runTx((tx) => {
-    if (!teamStats) {
-      fs.mkdirSync(team);
-      tx.created.push(team);
-    }
-    withProjectLock(project, `import ${mode}`, () => {
-      applyPlan(team, teamMd, plan, tx);
-      return importReceipt(project, pkg, mode, plan, clean);
+  if (clean) {
+    // 干净目录：照旧。计划只看包、不看本地现状，不会过时；锁文件住在 .team/ 里，所以这个空目录只能先建出来（记进回滚列表）
+    const plan = planClean(pkg);
+    runTx((tx) => {
+      if (!teamStats) {
+        fs.mkdirSync(team);
+        tx.created.push(team);
+      }
+      withProjectLock(project, `import ${mode}`, () => {
+        applyPlan(team, teamMd, plan, tx);
+        return importReceipt(project, pkg, mode, plan, true);
+      });
     });
-  });
+    return;
+  }
+  // 已有的 .team/：计划、落盘、失败回滚都在同一把项目锁里做完（和 inbox、role archive、手艺包一个结构）。
+  // 计划必须等拿到锁以后再算：锁外算好的计划等轮到自己时可能已经过时——别的 inbox / role archive / import 刚改过 .team/——
+  // 按旧计划落盘会把对方刚写的文件当成「本地没有」去新建（撞上系统错误），或者用旧名册盖掉刚登记的角色。
+  // 锁外只留不看本地现状的检查（验包、project_id 对得上、.team 的形态），它们一个字节都不写。
+  let plan;
+  withProjectLock(project, `import ${mode}`, () => runTx((tx) => {
+    plan = mode === 'merge' ? planMerge(project, pkg) : planReplace(project, pkg);
+    applyPlan(team, teamMd, plan, tx);
+    return importReceipt(project, pkg, mode, plan, false);
+  }));
   if (plan.conflicts.length) process.exitCode = 1;
 }
 
@@ -857,9 +871,13 @@ function cmdCraftImport(argv) {
   requireRoleDir(project, role); // 只写已经存在的角色，不替人建角色
   const pkg = readPackage(positional[0], KIND_CRAFT);
   const craftFile = path.join(teamPaths(project).roles, role, 'CRAFT.md');
-  guardPlainFile(craftFile, `roles/${role}/CRAFT.md`);
+  guardPlainFile(craftFile, `roles/${role}/CRAFT.md`); // 锁外先看一眼形态，问题早报
   withProjectLock(project, 'craft-pack import', () => runTx((tx) => {
-    const existing = lstat(craftFile) ? fs.readFileSync(craftFile, 'utf8') : '';
+    // 拿到锁以后才统计文件在不在、里面有什么，并且按「文件在不在」分支，不看内容空不空：
+    // 已经有一个 0 字节的 CRAFT.md 时也走替换（失败时还原成原来的空文件），不能走去新建——独占新建碰上已有文件会直接报系统错误。
+    // 形态也在锁里再看一遍，看的是真正要动手的那一份
+    const hadFile = guardPlainFile(craftFile, `roles/${role}/CRAFT.md`) !== null;
+    const existing = hadFile ? fs.readFileSync(craftFile, 'utf8') : '';
     const incoming = splitCraftEntries(pkg.files.get('CRAFT.md').data.toString('utf8'));
     if (!incoming.length) fail('手艺包里的 CRAFT.md 一条手艺都没有（每条手艺是一个顶格列表项），没有东西可追加；未改动任何文件。');
     const present = new Set(splitCraftEntries(existing).map((entry) => entry.key));
@@ -875,13 +893,13 @@ function cmdCraftImport(argv) {
     if (text && !text.endsWith('\n')) text += eol;
     if (text) text += eol;
     text += `${comment}${eol}${fresh.map((entry) => entry.lines.join(eol)).join(eol)}${eol}`;
-    if (existing) tx.replace(craftFile, text);
+    if (hadFile) tx.replace(craftFile, text);
     else {
       writeNew(craftFile, text);
       tx.created.push(craftFile);
     }
     return [
-      `已把手艺包追加到 roles/${role}/CRAFT.md：${existing ? '原有内容原样保留，在末尾追加' : '本地原来没有 CRAFT.md，已新建'} ${fresh.length} 条（手艺包里共 ${incoming.length} 条，${incoming.length - fresh.length} 条已经有了）`,
+      `已把手艺包追加到 roles/${role}/CRAFT.md：${existing ? '原有内容原样保留，在末尾追加' : hadFile ? '本地原来是一个空的 CRAFT.md，条目已经写进去' : '本地原来没有 CRAFT.md，已新建'} ${fresh.length} 条（手艺包里共 ${incoming.length} 条，${incoming.length - fresh.length} 条已经有了）`,
       `- 来源：项目「${pkg.source.project_name}」的角色 ${pkg.source.role}，project_id ${pkg.source.project_id}`,
       `- 现在 ${count + fresh.length} 条（硬上限 ${CRAFT_HARD_LIMIT} 条）`,
     ].join('\n');

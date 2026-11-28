@@ -62,7 +62,7 @@ node <仓库路径>/scripts/crew.mjs craft-pack import --project <新项目目�
 | `.team/roles/<角色名>/ROLE.md`、`STATE.md` | 角色自己 | 建角色时生成一次，之后脚本不再改。`STATE.md` 只留还在推进的事；它第一个二级标题下的列表，最前面 5 条会被摘进速览，所以最重要的事写在最上面 |
 | `.team/BRIEF.md` | `crew brief --write`，人工区例外 | `<!-- crew:manual:start -->` 和 `<!-- crew:manual:end -->` 之间是人工维护的核心红线，刷新时原样保留；其余部分每次重写 |
 | `.team/FACTS.md`（按需，手工建） | 各角色 | 一条事实一行，行首 `FACT-<号>`（可写成列表项），带 `YYYY-MM-DD` 日期；行内写了「【红线】」的会被挑进速览 |
-| `.team/CRAFT.md`（按需，手工建） | 项目里的人 | 项目级手艺，和角色手艺同一套写法：一条手艺一个顶格列表项（`- ` 开头）；以「- ★」开头的会被挑进速览，排在 `FACTS.md` 红线之后、各角色手艺之前，和它们共用 15 条。memloom 以后会把自己凝结出的条目以「- ★」单向写进这里，脚本只认这种行 |
+| `.team/CRAFT.md`（按需，手工建） | 项目里的人（memloom 只写它自管的那一段） | 项目级手艺，和角色手艺同一套写法：一条手艺一个顶格列表项（`- ` 开头）；以「- ★」开头的会被挑进速览，排在 `FACTS.md` 红线之后、各角色手艺之前，和它们共用 15 条。装了 memloom 时，它会把凝结出的条目以「- ★」单向写进这里由它自管的一段（`<!-- memloom:craft:start -->` 到 `<!-- memloom:craft:end -->`），段外归你手写；在脚本看来都是普通的行，只认「- ★」 |
 | `.team/roles/<角色名>/CRAFT.md`（按需，手工建） | 角色自己 | 一条手艺一个顶格列表项（`- ` 开头）；以「★」开头的会被挑进速览 |
 | `.team/roles/<角色名>/inbox/ACTIVE.md`（按需） | `crew inbox`，备注区随手写 | `<!-- crew:inbox:start -->` 和 `<!-- crew:inbox:end -->` 之间是「下一个序号」和未结案表格，脚本只做整行的增删改；标记之外的内容原样保留 |
 | `.team/roles/<角色名>/inbox/NNN-<标识>/ISSUE.md`（按需） | `crew inbox file` / `status`，正文和附件归角色 | 头部一对 `<!-- crew:issue:head:start -->`、`<!-- crew:issue:head:end -->` 之间是编号、标识、状态等六行，脚本只改「状态」那一行、只在「## 处理记录」下追加；正文和同目录的附件原样不动 |
@@ -81,8 +81,10 @@ node <仓库路径>/scripts/crew.mjs craft-pack import --project <新项目目�
 
 包是标准的 gzip 压缩 tar（`tar -tzf <包>` 能列出条目），第一个条目是清单 `crew-package.json`。导出时排除 `.mind.db*`、其它数据库和缓存目录、`.crew.lock`、`*.tmp` 这类临时文件，以及 `.env`、`*.pem`、`id_rsa*` 这类按名字看就像凭据的文件和含私钥块、固定形状令牌的内容——脚本认不出普通手写文字里的密钥，分享前请自己再看一眼。导入前所有检查（路径不越界、没有链接和重复条目、sha256、内外 project_id 一致）都做完才开始写，中途失败按相反顺序撤回。`.team/.gitignore` 和 `.team/CRAFT.md` 是普通文字，照常随包走。细节见 [references/PORTABLE.md](references/PORTABLE.md)。
 
-## 还没有做的
+## 和 memloom 的联动现在是什么样
 
-和 memloom 还没有真正接通：memloom 把凝结出的手艺写成「- ★」条目投到 `.team/CRAFT.md`、需要时调用 `crew brief --write` 刷新速览，这一侧要等 memloom 的后续阶段（M4），在那之前 `.team/CRAFT.md` 里只能是你手写的。`check` 只检查这个文件存不存在、形态对不对、条数超不超 40，不检查 memloom 装没装，更不读数据库。
+已经接通，也做过跨仓实测。memloom 把凝结出的原则写成「- ★ 触发场景：行动准则」，单向写进 `.team/CRAFT.md` 和已有角色的 `.team/roles/<角色名>/CRAFT.md` 里由它自管的一段（`<!-- memloom:craft:start -->` 到 `<!-- memloom:craft:end -->`）：段外的手写条目原样保留，手写加生成合计不超过 40 条，放不下就少写、不截句，也绝不从 Markdown 反写回它的数据库。速览只有 `crew brief --write` 这一个渲染器：memloom 只在你把可信的 `crew.mjs` 绝对路径配给它（`MEMLOOM_CREW_CLI`）时才调用这一条命令，没配就提示你手动刷新。memloom 仓库的离线测试里有一条用真实 `crew.mjs` 跑的联动用例（`tests/host-interop.test.ts`），已经对着本仓已发布的版本实跑通过；约定的全文在它的 `docs/HOST-CONTRACT.md` 第 7 节。
+
+本仓这一侧照旧不安装、不调用、不读取 memloom，也不读数据库：`check` 只检查 `.team/CRAFT.md` 存不存在、形态对不对、条数超不超 40，不检查 memloom 装没装。没装 memloom，这一页里的命令全都照常能用。
 
 开发者的离线回归：`node --test <仓库路径>/tests/crew.test.mjs <仓库路径>/tests/crew-inbox.test.mjs <仓库路径>/tests/crew-portable.test.mjs`（只在临时目录里操作）。两份跨领域示例（软件研发班底、短视频制片班底）在仓库的 `examples/` 下，各自 README 里的命令可以原样运行。

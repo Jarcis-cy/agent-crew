@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CREW = path.join(REPO, 'scripts', 'crew.mjs');
@@ -882,6 +882,173 @@ test('坏的文件形态：提前拒绝、不先建队、不把目录当成已�
     assert.match(result.stdout, pattern);
   }
   assert.match(result.stdout, /结论：未通过，发现 4 处问题：/);
+});
+
+// ---------------------------------------------------------------- 锁：持锁进程还在不在（Linux 的 /proc）
+
+// 起过的子进程都记着：测试没走到收尾就断了，也不留下后台进程
+const spawned = new Set();
+test.after(() => {
+  for (const child of spawned) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 起一个子进程：输出都收下来，到 limitMs 还没结束就被杀掉；起不来、被杀、正常退出都会让 done 有结果
+function start(args, limitMs) {
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], timeout: limitMs });
+  spawned.add(child);
+  const record = { child, stdout: '', stderr: '', error: null, done: null };
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    record.stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    record.stderr += chunk;
+  });
+  record.done = new Promise((resolve) => {
+    const settle = (code, signal) => resolve({ stdout: record.stdout, stderr: record.stderr, error: record.error, code, signal });
+    child.on('error', (error) => {
+      record.error = error;
+      settle(null, null);
+    });
+    child.on('close', settle);
+  });
+  return record;
+}
+
+const startCrew = (args, limitMs) => start([CREW, ...args], limitMs);
+
+// 最多等 ms；到点还没结束就杀掉并让测试失败，不让测试挂住
+async function finish(record, ms, what) {
+  let giveUpTimer;
+  const killer = setTimeout(() => record.child.kill('SIGKILL'), ms);
+  const giveUp = new Promise((resolve) => {
+    giveUpTimer = setTimeout(() => resolve(null), ms + 1000);
+  });
+  const outcome = await Promise.race([record.done, giveUp]);
+  clearTimeout(killer);
+  clearTimeout(giveUpTimer); // 计时器都清掉，别让它们在测试结束后还拖着事件循环
+  assert.ok(outcome, `${what}：${ms} 毫秒内没有结束，已经杀掉\nstderr:\n${record.stderr}`);
+  assert.equal(record.error, null, `${what}：子进程出错\n${record.error && record.error.stack}`);
+  return outcome;
+}
+
+// /proc/<pid>/stat 最后一个「)」之后的状态字母；没有 /proc 或进程已经没了返回 null
+function procState(pid) {
+  try {
+    const text = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return text.slice(text.lastIndexOf(')') + 1).trim()[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+test('认 /proc/<pid>/stat：状态取最后一个「)」之后的字母，进程名里有空格、括号也不认错；看不懂的内容一律返回 null（照旧当它还活着）', () => {
+  const samples = [
+    ['2129198 (MainThread) Z 2129191 2129190 2129184 0 -1 4227084 0 1', 'Z'],
+    ['1 (systemd) S 0 1 1 0 -1 4194560 1', 'S'],
+    ['2 (kthreadd) S 0 0 0 0 -1 0 0', 'S'],
+    ['77 (kworker/0:0H) I 2 0 0 0 -1 0 0', 'I'],
+    ['123 (a ) b) R 1 123 123 0 -1 0 0', 'R'], // 进程名里带括号和空格
+    ['45 (老内核) X 1 45 45 0 -1 0 0', 'X'],
+    ['45 (老内核) x 1 45 45 0 -1 0 0', 'x'],
+    // 看不懂的：空的、没有 pid、没有括号、括号后面没有字母、不是字符串
+    ['', null],
+    ['not a stat line', null],
+    ['(a) Z 1', null],
+    ['12 (only', null],
+    ['12 (a)', null],
+    ['12 (a) ', null],
+    [null, null],
+    [42, null],
+  ];
+  // crew.mjs 顶层会直接按命令行跑 main()，不能原样 import 进测试进程：这里另起一个子进程加载它，只调用导出来的解析函数
+  const script = [
+    `const crew = await import(${JSON.stringify(pathToFileURL(CREW).href)});`,
+    `const samples = ${JSON.stringify(samples.map(([text]) => text))};`,
+    'process.stdout.write(JSON.stringify(samples.map((text) => crew.procStateOf(text))));',
+    'process.exitCode = 0; // main() 没读到命令会打印用法并把退出码记成 2；这里只借它的解析函数，改回 0',
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(result.error, undefined, `加载 crew.mjs 的子进程没有正常结束\n${result.stderr}`);
+  assert.equal(result.status, 0, `子进程退出码不对\n${result.stderr}`);
+  assert.deepEqual(JSON.parse(result.stdout), samples.map(([, expected]) => expected));
+});
+
+// 造一个真僵尸的替身：它 spawn 一个立刻退出的子进程，然后同步阻塞、不回事件循环（libuv 就收不了尸），
+// 把僵尸的 pid 写进 readyFile；之后最多等到 stopFile 出现或 7 秒到，再回事件循环收尸、自己退出。
+// 它只动自己拉起的那个子进程，不碰任何别人的进程；全程不往 stdout 写东西
+const ZOMBIE_PARENT = `
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const [readyFile, stopFile] = process.argv.slice(1);
+const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+child.on('error', () => process.exit(3));
+const state = () => { try { const text = fs.readFileSync('/proc/' + child.pid + '/stat', 'utf8'); return text.slice(text.lastIndexOf(')') + 1).trim()[0]; } catch { return null; } };
+const until = Date.now() + 3000;
+while (Date.now() < until && state() !== 'Z') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+if (state() !== 'Z') process.exit(4);
+fs.writeFileSync(readyFile, String(child.pid));
+const cap = Date.now() + 7000;
+while (Date.now() < cap && !fs.existsSync(stopFile)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+`;
+
+test('锁（Linux）：进程已经退出、只是没人收尸（僵尸）留下的锁 → 立即判「已经不在了」，不再白等 5 秒；还活着的进程留下的锁照旧排队等', { skip: process.platform !== 'linux' && '只在 Linux 上有 /proc/<pid>/stat' }, async (t) => {
+  if (procState(process.pid) === null) {
+    t.skip('这台机器读不到 /proc/<pid>/stat，跳过');
+    return;
+  }
+  const dir = newDir('zombie');
+  init(dir);
+  const lockFile = team(dir, '.crew.lock');
+  const out = path.join(TMP_ROOT, 'zombie.tar.gz');
+  const ready = path.join(TMP_ROOT, 'zombie.ready');
+  const stop = path.join(TMP_ROOT, 'zombie.stop');
+  const parent = start(['-e', ZOMBIE_PARENT, ready, stop], 15000);
+  const deadline = Date.now() + 6000;
+  while (!fs.existsSync(ready) && Date.now() < deadline && parent.child.exitCode === null && parent.child.signalCode === null) await sleep(20);
+  assert.ok(fs.existsSync(ready), `替身没有造出僵尸就结束了（退出码 ${parent.child.exitCode}）\n${parent.stderr}`);
+  const zombie = Number(read(ready));
+  const owner = (pid) => `${JSON.stringify({ pid, started: '2026-11-28T10:00:00.000Z', command: 'inbox file' })}\n`;
+
+  // 1) 活着的进程（替身自己）留下的锁：照旧当它还在，命令排队等；锁一放就接着做完
+  assert.ok(['R', 'S'].includes(procState(parent.child.pid)), '前提：替身自己活着');
+  write(lockFile, owner(parent.child.pid));
+  const waiting = startCrew(['export', '--project', dir, '--out', out], 15000);
+  await sleep(600);
+  assert.equal(waiting.child.exitCode, null, '锁的主人还活着：命令还在排队，没有被当成「已经不在了」');
+  assert.equal(waiting.child.signalCode, null, '命令没有被超时杀掉');
+  assert.ok(!fs.existsSync(out), '还在排队，没有出包');
+  fs.unlinkSync(lockFile);
+  const released = await finish(waiting, 10000, '排队的 export');
+  assert.equal(released.code, 0, `锁放掉以后照常导出\n${released.stdout}\n${released.stderr}`);
+  assert.ok(!fs.existsSync(lockFile), '自己抢到的锁用完即删');
+
+  // 2) 僵尸留下的锁：不白等，立即按「进程已经不在了」拒绝；锁和项目文件都不动
+  assert.equal(procState(zombie), 'Z', '前提：这个 pid 现在是个真僵尸');
+  const stale = owner(zombie);
+  write(lockFile, stale);
+  const before = tree(team(dir));
+  const rejectedOut = path.join(TMP_ROOT, 'zombie-stale.tar.gz');
+  const rejected = await finish(startCrew(['export', '--project', dir, '--out', rejectedOut], 15000), 10000, '碰到僵尸锁的 export');
+  fails(rejected, new RegExp(`锁文件 .*\\.crew\\.lock 是上一次 crew 命令留下的（进程 ${zombie}，2026-11-28T10:00:00\\.000Z 开始，inbox file），那个进程已经不在了.*脚本不会自动清掉它，也没有改动任何文件`));
+  assert.doesNotMatch(rejected.stderr, /等了 5 秒/, '没有白等 5 秒再按「正在改」报错');
+  assert.equal(rejected.stdout, '', '被拒绝时不打印成功输出');
+  assert.equal(read(lockFile), stale, '别人留下的锁原样不动');
+  assert.deepEqual(tree(team(dir)), before, '项目文件一个没动');
+  assert.ok(!fs.existsSync(rejectedOut), '没有出包');
+  assert.equal(procState(zombie), 'Z', '命令跑完时僵尸还占着 pid：判定靠的是状态字母 Z，不是「进程没了」');
+
+  // 收尾：让替身回事件循环收尸退出；它不退出就杀掉，不留后台进程
+  write(stop, '');
+  const ended = await finish(parent, 5000, '造僵尸的替身');
+  assert.equal(ended.code, 0, `替身应当正常退出\n${ended.stderr}`);
+  assert.equal(procState(zombie), null, '替身退出时把这个僵尸收掉了');
+
+  // 按提示手工移除后照常
+  fs.unlinkSync(lockFile);
+  const again = run(['export', '--project', dir, '--out', path.join(TMP_ROOT, 'zombie-again.tar.gz')]); // 换一个包名：同名包已存在时 export 本来就拒绝覆盖
+  assert.equal(again.code, 0, again.stderr);
 });
 
 // ---------------------------------------------------------------- SKILL.md

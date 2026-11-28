@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArchive, buildArchive, budget } from '../scripts/crew-tar.mjs';
 
@@ -81,6 +81,63 @@ function symlink(target, link, t) {
 const init = (dir, name = '测试项目', extra = []) => ok(run(['init', '--project', dir, '--name', name, ...extra]));
 const addRole = (dir, slug, title, scope) => ok(run(['role', 'add', '--project', dir, slug, '--title', title, '--scope', scope]));
 const check = (dir) => run(['check', '--project', dir]);
+// ---------------------------------------------------------------- 异步起进程（等锁的场景要用）
+
+// 起过的子进程都记着：测试没走到收尾就断了，也不留下后台进程
+const spawned = new Set();
+test.after(() => {
+  for (const child of spawned) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 起一个子进程：输出都收下来，到 limitMs 还没结束就被杀掉；起不来、被杀、正常退出都会让 done 有结果
+function start(args, limitMs) {
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], timeout: limitMs });
+  spawned.add(child);
+  const record = { child, stdout: '', stderr: '', error: null, done: null };
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    record.stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    record.stderr += chunk;
+  });
+  record.done = new Promise((resolve) => {
+    const settle = (code, signal) => resolve({ stdout: record.stdout, stderr: record.stderr, error: record.error, code, signal });
+    child.on('error', (error) => {
+      record.error = error;
+      settle(null, null);
+    });
+    child.on('close', settle);
+  });
+  return record;
+}
+
+const startCrew = (args, limitMs) => start([CREW, ...args], limitMs);
+
+// 最多等 ms；到点还没结束就杀掉并让测试失败，不让测试挂住
+async function finish(record, ms, what) {
+  let giveUpTimer;
+  const killer = setTimeout(() => record.child.kill('SIGKILL'), ms);
+  const giveUp = new Promise((resolve) => {
+    giveUpTimer = setTimeout(() => resolve(null), ms + 1000);
+  });
+  const outcome = await Promise.race([record.done, giveUp]);
+  clearTimeout(killer);
+  clearTimeout(giveUpTimer); // 计时器都清掉，别让它们在测试结束后还拖着事件循环
+  assert.ok(outcome, `${what}：${ms} 毫秒内没有结束，已经杀掉\nstderr:\n${record.stderr}`);
+  assert.equal(record.error, null, `${what}：子进程出错\n${record.error && record.error.stack}`);
+  return outcome;
+}
+
+async function until(predicate, ms, what) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(20);
+  }
+  assert.fail(what);
+}
 
 // 一个像样的源项目：三个角色、速览、带【红线】的事实、多行手艺、交接区里一张已归档带附件、一张未结、一个归档过的角色
 function buildProject(dir) {
@@ -454,6 +511,64 @@ test('导入只接受同一个项目（project_id 相同）；目标路径上有
   assert.deepEqual(fs.readdirSync(outside), ['storyboard-ep3.md'], '链接目标里没有多出任何文件');
 });
 
+// 占锁的替身：按 crew.mjs 同一套办法（独占新建 .team/.crew.lock）把项目锁住，等到放行文件出现就把 source 的字节原样写到 target、再放锁。
+// 它自己有上限：最多占 8 秒，等没等到放行都会放锁退出，不会把测试挂住
+const LOCK_HOLDER = `
+import fs from 'node:fs';
+const [project, target, source, goFile] = process.argv.slice(1);
+const lock = project + '/.team/.crew.lock';
+fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, started: new Date().toISOString(), command: '测试替身：占着锁' }) + '\\n', { flag: 'wx' });
+const deadline = Date.now() + 8000;
+while (!fs.existsSync(goFile) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+if (fs.existsSync(goFile)) fs.writeFileSync(target, fs.readFileSync(source));
+fs.unlinkSync(lock);
+`;
+
+test('import（已有的 .team，默认 merge）：等锁期间本地被别的 crew 命令改了，拿到锁以后按现状重算计划，不按锁外算的旧计划落盘；等锁期间自己一个字节不写', async () => {
+  const dir = newDir('lk');
+  buildProject(dir);
+  const pkg = path.join(TMP_ROOT, 'lk.tar.gz');
+  ok(run(['export', '--project', dir, '--out', pkg]));
+  // 本地先少一个包里有的文件：锁外算的旧计划会想把它「新建」出来
+  const target = team(dir, 'roles', 'director', 'refs', 'storyboard-ep3.md');
+  const original = fs.readFileSync(target);
+  const originalCopy = path.join(TMP_ROOT, 'lk-original.md');
+  fs.writeFileSync(originalCopy, original);
+  fs.rmSync(target);
+  const lockFile = team(dir, '.crew.lock');
+  const go = path.join(TMP_ROOT, 'lk-go');
+  const withoutLock = () => fingerprint(team(dir)).split('\n').filter((line) => !line.includes('/.crew.lock ')).join('\n');
+  const before = withoutLock();
+
+  // 1) 另一个 crew 命令（替身）占着锁，导入命令排在门外
+  const holder = start(['--input-type=module', '-e', LOCK_HOLDER, dir, target, originalCopy, go], 12000);
+  await until(() => fs.existsSync(lockFile), 5000, '替身没有抢到锁');
+  const importer = startCrew(['import', '--project', dir, pkg], 15000);
+  await sleep(900); // 等它真的在门外排着（旧代码在这段时间里已经把计划算完了）
+  assert.equal(importer.child.exitCode, null, '导入命令还在排队，没有提前结束');
+  assert.equal(importer.child.signalCode, null, '导入命令没有被超时杀掉');
+  assert.match(read(lockFile), /"command":"测试替身：占着锁"/, '锁是替身的，导入命令还没进去');
+  assert.equal(withoutLock(), before, '等锁期间导入命令没往 .team/ 写任何东西（锁文件除外）');
+  assert.ok(!fs.existsSync(target), '没有在锁外按旧计划提前建文件');
+
+  // 2) 持锁的替身把本地改了（把包里也有的那个文件原样写回来），然后放锁
+  write(go, '');
+  await finish(holder, 5000, '替身放锁退出');
+  assert.ok(!fs.existsSync(lockFile), '替身已经放锁');
+
+  // 3) 导入命令拿到锁以后看到的是现状：那个文件两边一样，不新建、不覆盖，正常结束
+  const result = await finish(importer, 10000, '导入命令');
+  assert.equal(result.code, 0, `导入应当成功\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /EEXIST|没有预料到/, '没有按锁外的旧计划去「新建」一个已经有的文件');
+  assert.match(result.stdout, /已导入项目包（merge）/);
+  assert.match(result.stdout, /- 新增文件 0 个\n/);
+  assert.match(result.stdout, /两边内容一致、没有动：\d+ 个文件/);
+  assert.doesNotMatch(result.stdout, /处冲突/, '没有冲突');
+  assert.deepEqual(fs.readFileSync(target), original, '那个文件是替身写回的原样内容，导入命令没有再动它');
+  assert.ok(!fs.existsSync(lockFile), '导入命令用完锁就删');
+  assert.equal(check(dir).code, 0, '导入以后自检通过');
+});
+
 // ---------------------------------------------------------------- replace
 
 test('replace：本地有包里没有的交接单时整个拒绝、零改动；能安全替换时只换包里列出的内容，本地独有角色、文件和 manifest 都留着', () => {
@@ -821,6 +936,34 @@ test('手艺包：只写给已存在的角色、只追加新条目、CRLF 与用
   fs.mkdirSync(team(asDir, 'roles', 'editor', 'CRAFT.md'));
   fails(run(['craft-pack', 'import', '--project', asDir, '--role', 'editor', craft]), /CRAFT\.md（.*）不是普通文件/);
   assert.ok(fs.statSync(team(asDir, 'roles', 'editor', 'CRAFT.md')).isDirectory());
+});
+
+test('手艺包导入碰到 0 字节的 CRAFT.md：当成已有文件往里写（走替换、不走新建），退出 0、条目真实在、再导一次不重复', () => {
+  const src = newDir('c0-src');
+  buildProject(src);
+  const craft = path.join(TMP_ROOT, 'c0.tar.gz');
+  ok(run(['craft-pack', 'export', '--project', src, '--role', 'director', '--out', craft]));
+  const dst = newDir('c0-dst');
+  init(dst);
+  addRole(dst, 'editor', '剪辑', '负责剪辑');
+  const craftFile = team(dst, 'roles', 'editor', 'CRAFT.md');
+  write(craftFile, ''); // 手工建了一个空文件占位：文件在，但是 0 字节
+  assert.equal(fs.statSync(craftFile).size, 0, '前提：文件在，但是 0 字节');
+
+  const first = ok(run(['craft-pack', 'import', '--project', dst, '--role', 'editor', craft]));
+  assert.match(first.stdout, /本地原来是一个空的 CRAFT\.md，条目已经写进去 3 条（手艺包里共 3 条，0 条已经有了）/);
+  assert.match(first.stdout, /现在 3 条（硬上限 40 条）/);
+  const text = read(craftFile);
+  const [head, ...body] = text.split('\n');
+  assert.match(head, /^<!-- 下面 3 条手艺由 crew craft-pack import 追加，来自项目「科技短视频系列」的角色 director，\d{4}-\d{2}-\d{2} -->$/, '第一行就是来源注释，前面没有凭空多出空行');
+  assert.equal(body.join('\n'), '- 先定节奏再画面：口播类先用 2 秒一个信息点划节奏，再补画面。\n  来源：第 2 集返工，2026-11-20。\n- ★ 字号不小于 1080p 画布下的 48px。\n- 字幕逐句断，单行不超过 18 个字。\n', '包里 3 条手艺原样写进去，一条不少、不多');
+  assert.equal(check(dst).code, 0, '写完以后自检通过');
+  assert.ok(!fs.existsSync(team(dst, '.crew.lock')), '用完锁就删');
+
+  // 再导一次：条目都认得出是已有的，一个字节不动
+  const second = ok(run(['craft-pack', 'import', '--project', dst, '--role', 'editor', craft]));
+  assert.match(second.stdout, /3 条手艺，editor 的 CRAFT\.md 里都已经有了；没有改动/);
+  assert.equal(read(craftFile), text, '二次导入不复制、不改写');
 });
 
 // ---------------------------------------------------------------- 示例
