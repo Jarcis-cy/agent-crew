@@ -856,20 +856,21 @@ function readManualRegion(briefPath) {
   return inner.length ? `${inner.join('\n')}\n` : '';
 }
 
-function renderTodo(groups, count) {
-  const parts = groups.map((group) => {
-    const items = group.items.slice(0, count).map((item) => `- ${item}`).join('\n');
-    return `### ${group.title}（\`${group.slug}\`）\n\n${items}\n`;
-  });
-  return `\n## 在办事项\n\n${parts.join('\n')}`;
+// 在办事项正文：每个角色一节，条目整条进、不压缩不改写
+function renderTodoBody(picks) {
+  return picks
+    .map(({ group, items }) => `### ${group.title}（\`${group.slug}\`）\n\n${items.map((item) => `- ${item}`).join('\n')}\n`)
+    .join('\n');
 }
 
 function renderRed(lines) {
   return `\n## 避坑红线（自动汇总）\n\n${lines.map((line) => `- ${line}`).join('\n')}\n`;
 }
 
-// 固定部分（抬头、名册、人工红线区）必留。在办事项：k 从 5 往回减，每个角色取自己最前面的 min(k, 条数) 条，
-// 直到放得下为止（条数少的角色不会拖累别人）；红线逐条尝试。都是整条进出，不压缩不截断。
+// 固定部分（抬头、名册、人工红线区）必留。在办事项先试「每个角色同样多的前 k 条」，k 从 5 往回减；
+// 连每角色 1 条都放不下时，按名册顺序逐角色试它的完整首条，放不下的角色跳过，不为绕开超长首条去挑它后面的条目。
+// 只要有事没放进来，就一定在正文里留一句遗漏说明并指向各角色 STATE.md：这句说明先占预算，红线不能把它挤掉。
+// 一条都放不下也照样留提示；连提示都放不下就拒绝刷新，绝不静默丢掉在办事项。都是整条进出，不压缩不截断。
 function renderBrief({ name, domain, goal = '', roster, manual, groups, redLines }) {
   const roleLine = roster.length ? roster.map((row) => `\`${row.slug}\` ${row.title}`).join('、') : '暂无';
   const header =
@@ -887,21 +888,51 @@ function renderBrief({ name, domain, goal = '', roster, manual, groups, redLines
   }
   const fits = (candidate) => countChars(text + candidate) <= BRIEF_LIMIT;
 
-  // 1) 在办事项：k 从 5 往回减，每个角色取自己最前面的 min(k, 条数) 条，放得下为止
-  let count = 0;
-  if (groups.length) {
-    for (count = STATE_PICK; ; count -= 1) {
-      const todo = count > 0 ? renderTodo(groups, count) : '';
-      if (count === 0 || fits(todo)) {
-        text += todo;
-        break;
-      }
+  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  const todoSection = (body) => `\n## 在办事项\n\n${body}`;
+  const uniformNotice = (count) => `\n（篇幅有限，每个角色最多放了最前面的 ${count} 条，其余看各自的 STATE.md。）\n`;
+  const mixedNotice =
+    '\n（篇幅有限，下面只放了放得下的最早几条；没放进来的在办事项和各角色的后续条目，完整内容看各自的 STATE.md。）\n';
+  const noneNotice = `（各角色的在办事项因为 ${fmt(BRIEF_LIMIT)} 字上限一条都没放进来，完整内容看各自的 STATE.md。）\n`;
+
+  // 1) 每个角色同样多的前 k 条：k 从 5 往回减，放得下就整条进，放不下就一起少取一条（条数少的角色不拖累别人）
+  let shown = 0;
+  for (let count = STATE_PICK; total && count >= 1; count -= 1) {
+    const picks = groups.map((group) => ({ group, items: group.items.slice(0, count) }));
+    const picked = picks.reduce((sum, row) => sum + row.items.length, 0);
+    const candidate = todoSection(renderTodoBody(picks) + (picked < total ? uniformNotice(count) : ''));
+    if (fits(candidate)) {
+      text += candidate;
+      shown = picked;
+      break;
     }
   }
-  const shown = groups.reduce((sum, group) => sum + Math.min(count, group.items.length), 0);
-  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  // 2) 连每角色 1 条都放不下：按名册顺序逐角色试完整首条，放得下的角色照样展示
+  if (total && !shown) {
+    const picks = [];
+    for (const group of groups) {
+      const attempt = [...picks, { group, items: group.items.slice(0, 1) }];
+      if (fits(todoSection(renderTodoBody(attempt) + mixedNotice))) picks.push(attempt[attempt.length - 1]);
+    }
+    if (picks.length) {
+      text += todoSection(renderTodoBody(picks) + mixedNotice);
+      shown = picks.length;
+    }
+  }
+  // 3) 一条都放不下也必须留下明确提示；连这句提示都放不下就拒绝，不让人误以为项目里没有在办事项
+  if (total && !shown) {
+    const candidate = todoSection(noneNotice);
+    if (!fits(candidate)) {
+      fail(
+        `速览的固定部分（抬头、名册、人工核心红线区）虽然没超过 ${fmt(BRIEF_LIMIT)} 字上限（现在 ${fmt(fixedSize)} 字），` +
+          '但剩下的地方连一条最简的在办事项遗漏提示也放不下，写出去会让人以为项目里没有在办事项。' +
+          '请先精简人工核心红线区或名册里的职责描述；BRIEF.md 没有改动。',
+      );
+    }
+    text += candidate;
+  }
 
-  // 2) 红线：逐条尝试，内容优先于提示
+  // 4) 红线：逐条尝试，在办事项和它的遗漏说明已经先占好位置
   const kept = [];
   for (const line of redLines) {
     if (fits(renderRed([...kept, line]))) kept.push(line);
@@ -909,7 +940,7 @@ function renderBrief({ name, domain, goal = '', roster, manual, groups, redLines
   let rest = kept.length ? renderRed(kept) : '';
   const dropped = redLines.length - kept.length;
 
-  // 3) 说明与占位（放得下才加）。有红线却没放下时绝不能写「暂无」
+  // 5) 说明与占位（放得下才加）。有红线却没放下时绝不能写「暂无」
   if (dropped) {
     const notice = kept.length
       ? `\n（还有 ${dropped} 条红线因为 ${fmt(BRIEF_LIMIT)} 字上限没放进来，完整内容见 FACTS.md 和各角色的 CRAFT.md。）\n`
@@ -918,14 +949,7 @@ function renderBrief({ name, domain, goal = '', roster, manual, groups, redLines
   } else if (!redLines.length && fits(rest + BRIEF_RED_PLACEHOLDER)) {
     rest += BRIEF_RED_PLACEHOLDER;
   }
-  if (shown < total) {
-    const notice = count > 0
-      ? `\n（篇幅有限，每个角色最多放了最前面的 ${count} 条，其余看各自的 STATE.md。）\n`
-      : `\n## 在办事项\n\n（各角色的在办事项因为 ${fmt(BRIEF_LIMIT)} 字上限一条都没放进来，完整内容看各自的 STATE.md。）\n`;
-    if (fits(notice + rest)) text += notice;
-  } else if (!groups.length && fits(BRIEF_TODO_PLACEHOLDER + rest)) {
-    text += BRIEF_TODO_PLACEHOLDER;
-  }
+  if (!total && fits(BRIEF_TODO_PLACEHOLDER + rest)) text += BRIEF_TODO_PLACEHOLDER;
   return text + rest;
 }
 

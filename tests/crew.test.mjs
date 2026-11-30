@@ -683,6 +683,81 @@ test('brief 超预算时如实注明还有几条没放进来，不写「暂无�
   assert.doesNotMatch(text, /（暂无/, '被省略的内容不能说成「暂无」');
   assert.equal(run(['check', '--project', dir]).code, 0);
 });
+
+test('brief：长首条放不下时按名册顺序逐角色试完整首条，能放下的照样展示，遗漏说明不被红线挤掉', () => {
+  const dir = newDir('mixed');
+  init(dir, '混合项目');
+  addRole(dir, 'heavy', '重型', '负责重活');
+  addRole(dir, 'light', '轻型', '负责轻活');
+  addRole(dir, 'later', '后置', '负责后面的活');
+  const huge = `把重型那块的老代码整体重写一遍：${'先摸清调用方，再按新接口分批替换，最后补回归。'.repeat(78)}`;
+  assert.ok(charCount(huge) > 1700, `长首条 ${charCount(huge)} 字`);
+  withState(dir, 'heavy', [huge]);
+  withState(dir, 'light', ['把接口文档补齐']);
+  withState(dir, 'later', ['补一版回归用例']);
+  withManual(dir, '- 人工红线：不能跳过测试。');
+  write(team(dir, 'FACTS.md'), [1, 2, 3].map((i) => `- FACT-${i}【红线】2026-11-20 第 ${i} 条红线，${'说明。'.repeat(220)}`).join('\n') + '\n');
+
+  const preview = ok(run(['brief', '--project', dir]));
+  assert.ok(charCount(preview.stdout) <= 2000, `速览 ${charCount(preview.stdout)} 字，应不超过 2000`);
+  assert.match(preview.stdout, /### 轻型（`light`）\n\n- 把接口文档补齐\n/, '短首条要照常展示');
+  assert.match(preview.stdout, /### 后置（`later`）\n\n- 补一版回归用例\n/, '排在后面的短首条也要展示');
+  assert.doesNotMatch(preview.stdout, /### 重型/, '超长首条整条不进速览');
+  assert.ok(!preview.stdout.includes(huge.slice(0, 40)), '超长首条不截半句');
+  assert.match(preview.stdout, /没放进来的在办事项和各角色的后续条目，完整内容看各自的 STATE.md。/);
+  assert.doesNotMatch(preview.stdout, /（暂无/, '有遗漏时不能说成「暂无」');
+  assert.ok(preview.stdout.includes('- 人工红线：不能跳过测试。\n'), '人工红线区原样保留');
+
+  ok(run(['brief', '--project', dir, '--write']));
+  assert.equal(read(team(dir, 'BRIEF.md')), preview.stdout, '预览和 --write 的内容一致');
+});
+
+test('brief：所有角色的首条都放不下、红线又很多时，先留遗漏说明的预算，不写「暂无」', () => {
+  const dir = newDir('allbig');
+  init(dir, '全超长项目');
+  for (const [slug, title] of [['a', '甲'], ['b', '乙'], ['c', '丙']]) {
+    addRole(dir, slug, title, `负责${title}的活`);
+    withState(dir, slug, [`第 ${title} 条超长事项：${'这段写得很长，交代背景、下一步和等谁。'.repeat(90)}`]);
+  }
+  // 先量出固定部分，再把红线配成「正好占满剩余空间、只留一条比遗漏提示更小的缝」：旧代码会把提示挤掉
+  const fixed = charCount(ok(run(['brief', '--project', dir])).stdout.split('\n## 在办事项')[0]);
+  const size = Math.floor((2000 - fixed - 50) / 3);
+  const factLine = (index) => {
+    const head = `- FACT-${index}【红线】2026-11-20 第 ${index} 条红线，`;
+    return head + '说明。'.repeat(Math.round((size - head.length) / 3));
+  };
+  write(team(dir, 'FACTS.md'), Array.from({ length: 12 }, (_, index) => factLine(index + 1)).join('\n') + '\n');
+
+  const preview = ok(run(['brief', '--project', dir]));
+  assert.ok(charCount(preview.stdout) <= 2000, `速览 ${charCount(preview.stdout)} 字，应不超过 2000`);
+  assert.match(preview.stdout, /## 在办事项\n\n（各角色的在办事项因为 2,000 字上限一条都没放进来，完整内容看各自的 STATE.md。）\n/, '一条都没放下时也要有明确提示');
+  assert.doesNotMatch(preview.stdout, /（暂无/, '有在办事项却一条没放下时不能说「暂无」');
+  assert.match(preview.stdout, /## 避坑红线（自动汇总）\n\n- 【FACT-1】/, '红线照旧往剩下的空间里放');
+
+  ok(run(['brief', '--project', dir, '--write']));
+  assert.equal(read(team(dir, 'BRIEF.md')), preview.stdout, '预览和 --write 的内容一致');
+});
+
+test('brief：固定部分没超限但连一句在办事项遗漏提示也放不下时，预览和写入都明确拒绝，旧文件一字不动', () => {
+  const dir = newDir('nomargin');
+  init(dir, '挤满的项目');
+  addRole(dir, 'a', '甲', '负责甲的活');
+  withState(dir, 'a', ['补一版回归用例']);
+  // 先用一段短人工区量出「抬头 + 人工区」这一点固定部分的字数，再把人工区撑到离上限只剩 10 字
+  const briefFile = team(dir, 'BRIEF.md');
+  write(briefFile, read(briefFile).replace(`${MANUAL_PLACEHOLDER}\n`, '- 短。\n'));
+  const measured = charCount(ok(run(['brief', '--project', dir])).stdout.split('\n## 在办事项')[0]);
+  const target = 1990;
+  write(briefFile, read(briefFile).replace('- 短。\n', `- ${'坑'.repeat(target - measured + 2)}\n`));
+  const before = read(briefFile);
+
+  const preview = fails(run(['brief', '--project', dir]), /连一条最简的在办事项遗漏提示也放不下/);
+  assert.match(preview.stderr, /现在 1,990 字/);
+  assert.match(preview.stderr, /BRIEF\.md 没有改动/);
+  assert.doesNotMatch(preview.stderr, /已超过 2,000 字上限/);
+  fails(run(['brief', '--project', dir, '--write']), /连一条最简的在办事项遗漏提示也放不下/);
+  assert.equal(read(briefFile), before, 'BRIEF.md 一字不动');
+});
 test('brief：人工红线区单独超限时报错并保留原文；缺人工区标记时拒绝刷新', () => {
   const dir = newDir('manual');
   init(dir);
