@@ -108,6 +108,46 @@ function symlink(target, link, t) {
   return true;
 }
 
+
+for (const [label, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+  test(`名册标记：连续新增和归档保留一对标记及区外字节（${label}）`, () => {
+    const dir = newDir(`roster-${label}`);
+    init(dir);
+    const file = team(dir, 'TEAM.md');
+    const original = read(file).replaceAll('\n', eol).replace(/(?:\r?\n)$/, '');
+    const startLine = `  ${ROSTER_START} \t${eol}`;
+    const endLine = `\t${ROSTER_END}  `;
+    const customized = `手写前文${eol}${original}`
+      .replace(`${ROSTER_START}${eol}`, startLine)
+      .replace(ROSTER_END, endLine) + `${eol}手写尾文（无末尾换行）`;
+    write(file, customized);
+    const prefix = customized.slice(0, customized.indexOf(startLine) + startLine.length);
+    const suffix = customized.slice(customized.indexOf(endLine));
+
+    function verify(expected) {
+      const actual = read(file);
+      assert.equal(actual.split(ROSTER_START).length - 1, 1);
+      assert.equal(actual.split(ROSTER_END).length - 1, 1);
+      assert.ok(actual.startsWith(prefix));
+      assert.ok(actual.endsWith(suffix));
+      const body = actual.slice(prefix.length, actual.length - suffix.length);
+      assert.ok(body.endsWith(eol));
+      assert.equal(body.replaceAll(eol, '').includes('\n'), false);
+      assert.equal(body.replaceAll(eol, '').includes('\r'), false);
+      for (const [slug, title, scope] of [['alpha', '甲', '甲职责'], ['beta', '乙', '乙职责']]) {
+        assert.equal(body.includes(`| \`${slug}\` | ${title} | ${scope} |`), expected.includes(slug));
+      }
+    }
+
+    verify([]);
+    addRole(dir, 'alpha', '甲', '甲职责');
+    verify(['alpha']);
+    addRole(dir, 'beta', '乙', '乙职责');
+    verify(['alpha', 'beta']);
+    ok(run(['role', 'archive', '--project', dir, 'alpha']));
+    verify(['beta']);
+  });
+}
 // ---------------------------------------------------------------- init
 
 test('init：重复执行不覆写、不改 project_id；换项目名或领域报冲突且不重置', () => {

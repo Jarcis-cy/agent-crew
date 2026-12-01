@@ -422,8 +422,10 @@ function replaceRegion(text, startMarker, endMarker, regionText) {
   const region = findRegion(text, startMarker, endMarker);
   if (!region) return null;
   const crlf = region.lines[region.start].endsWith('\r');
-  const body = regionText.endsWith('\n') ? regionText.slice(0, -1) : regionText;
-  const replacement = body.split('\n').map((line) => (crlf ? `${line}\r` : line));
+  const rendered = findRegion(regionText, startMarker, endMarker);
+  if (!rendered) return null;
+  const replacement = rendered.lines.slice(rendered.start + 1, rendered.end)
+    .map((line) => (crlf ? `${line}\r` : line));
   return [...region.lines.slice(0, region.start + 1), ...replacement, ...region.lines.slice(region.end)].join('\n');
 }
 
